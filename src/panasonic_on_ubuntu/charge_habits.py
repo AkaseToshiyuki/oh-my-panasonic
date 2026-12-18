@@ -21,6 +21,11 @@ def predict(events, now):
         date = (today+timedelta(days=offset)).date()
         samples = [median(times) for day,times in days.items()
                    if day < today.date() and day.weekday() == date.weekday() and max(times)-min(times) <= 30]
+        if len(samples) >= 5 and max(samples)-min(samples) > 90:
+            center = median(samples)
+            regular = [value for value in samples if abs(value-center) <= 45]
+            if len(regular) == len(samples)-1:
+                samples = regular
         if len(samples) < 3 or max(samples)-min(samples) > 90:
             continue
         minute = round(median(samples))
@@ -48,6 +53,7 @@ class Habits:
         if not isinstance(self.events,list): self.events=[]
         self.connected = None
         self.last_seen = None
+        self._minute = self._prediction = None
         self.pending = None
 
     def observe(self, data, driver, now, enabled=True):
@@ -72,4 +78,11 @@ class Habits:
         if changed:
             from .care import atomic
             atomic(self.path,{'version':1,'timezone':self.zone,'departures':self.events},0o600)
-        return predict(self.events,now) if enabled else None
+        minute = int(now // 60)
+        if not enabled:
+            self._minute = None
+            return None
+        if changed or minute != self._minute:
+            self._prediction = predict(self.events, now)
+            self._minute = minute
+        return self._prediction

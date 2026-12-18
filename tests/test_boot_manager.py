@@ -10,6 +10,29 @@ def original():
     return bytes(data)
 
 class BootManagerTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os,'posix_fadvise'),'Linux disk resume')
+    def test_disk_resume_reads_guard_record_again_before_initialization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            record=root/'state.bin'
+            record.touch()
+            events=[]
+            def advise(fd,offset,length,advice):
+                self.assertEqual(os.fstat(fd).st_ino,record.stat().st_ino)
+                self.assertEqual((offset,length,advice),(0,0,os.POSIX_FADV_DONTNEED))
+                events.append('discard')
+            with patch.object(m,'STORE',root),patch.object(m,'DIRECTORY',root),\
+                 patch.object(os,'posix_fadvise',side_effect=advise),\
+                 patch.object(m,'initialize',side_effect=lambda:events.append('initialize')):
+                m.resume_from_disk()
+                self.assertEqual(events,[])
+                (root/'enabled').touch()
+                m.resume_from_disk()
+                self.assertEqual(events,['discard','initialize'])
+                with patch.object(os,'posix_fadvise',side_effect=OSError('I/O error')),self.assertRaises(OSError):
+                    m.resume_from_disk()
+                self.assertEqual(events,['discard','initialize'])
+
     def test_confirmation_requires_each_service_to_be_active(self):
         with patch.object(m,'run',return_value='active\ninactive\nactive\n'):
             with self.assertRaises(m.HealthNotReady):m.require_services()

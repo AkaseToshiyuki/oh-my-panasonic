@@ -1,6 +1,6 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {selection, POLLED, cpuSample, cpuPercent, memoryPercent, powerValues, batteryValues, render} from './statusbar-format.js';
+import {selection, needsPowerSample, needsPolling, cpuSample, cpuPercent, memoryPercent, powerValues, batteryValues, render} from './statusbar-format.js';
 
 function read(file, cancel) {
     return new Promise((resolve,reject)=>file.load_contents_async(cancel,(object,result)=>{
@@ -40,8 +40,12 @@ export class CompactStatus {
         else this.draw();
     }
     updateBattery(proxy) {
+        const polling = needsPolling(this.items, this.battery);
         this.battery = proxy?.g_name_owner ? batteryValues(name=>proxy.get_cached_property(name)?.unpack()) : {};
-        this.draw();
+        if (polling !== needsPolling(this.items, this.battery))
+            this.restart();
+        else
+            this.draw();
     }
     setVisible(visible) { if (visible !== this.visible) { this.visible=visible; this.restart(); } }
     restart() {
@@ -50,7 +54,7 @@ export class CompactStatus {
         this.timer=this.warmupTimer=0; this.cancel?.cancel(); this.cancel=null; this.metrics={};
         if (!this.visible || !this.items.includes('cpu')) this.previous=null;
         this.draw();
-        if (!this.alive || !this.visible || !this.items.some(k=>POLLED.includes(k))) return;
+        if (!this.alive || !this.visible || !needsPolling(this.items, this.battery)) return;
         const cancel = this.cancel = new Gio.Cancellable();
         this.sample(cancel);
         if (this.items.includes('cpu') && !this.previous)
@@ -71,7 +75,7 @@ export class CompactStatus {
         const [cpu,memory,power] = await Promise.all([
             this.items.includes('cpu') ? load('/proc/stat') : null,
             this.items.includes('memory') ? load('/proc/meminfo') : null,
-            this.items.some(k=>['cpu_power','platform_power','temperature','remaining'].includes(k)) ? load('/run/panasonic-on-ubuntu/power.json') : null,
+            needsPowerSample(this.items, this.battery) ? load('/run/panasonic-on-ubuntu/power.json') : null,
         ]);
         if (!this.alive || cancel !== this.cancel || cancel.is_cancelled()) return;
         if (cpu) { previous=cpuSample(cpu); values.cpu=cpuPercent(this.previous,previous); }

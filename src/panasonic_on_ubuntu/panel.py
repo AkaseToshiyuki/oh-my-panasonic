@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import time
 from gi.repository import Gio, GLib
+from .desktop import optional_settings
 
 UUID = 'panasonic-on-ubuntu@local'
 PANEL = 'io.github.panasonic_on_ubuntu.Panel'
@@ -58,8 +59,10 @@ def show(autostart=False):
     if show_native():
         subprocess.run(['systemctl', '--user', 'stop', 'pou-tray.service'], timeout=5, check=False)
         return
+    settings = None
     if Path('/usr/share/gnome-shell/extensions/' + UUID).is_dir() and 'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper():
-        settings = Gio.Settings.new('org.gnome.shell')
+        settings = optional_settings('org.gnome.shell', 'enabled-extensions')
+    if settings is not None:
         enabled = settings.get_strv('enabled-extensions')
         if UUID not in enabled:
             settings.set_strv('enabled-extensions', [*enabled, UUID])

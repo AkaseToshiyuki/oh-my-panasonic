@@ -9,10 +9,12 @@ import sys
 
 DMI = Path('/sys/class/dmi/id')
 LOAD = Path('/etc/modules-load.d/oh-my-panasonic.conf')
-BACKENDS = {'sv7': ('pou-firmware', '0.8.3'), 'sr3': ('pou-sr3-fan', '0.2.3')}
+BACKENDS = {'sv7': ('pou-firmware', '0.8.5'), 'sr3': ('pou-sr3-fan', '0.2.5')}
 LEGACY = (('pou-firmware','0.7.1'), ('pou-firmware','0.7.2'), ('pou-firmware','0.8.0'),
           ('pou-firmware','0.8.1'), ('pou-sr3-fan','0.1.0'), ('pou-sr3-fan','0.2.0'),
-          ('pou-sr3-fan','0.2.1'), ('pou-sr3-fan','0.2.2'), ('pou-firmware','0.8.2'))
+          ('pou-sr3-fan','0.2.1'), ('pou-sr3-fan','0.2.2'), ('pou-firmware','0.8.2'),
+          ('pou-firmware','0.8.3'), ('pou-sr3-fan','0.2.3'),
+          ('pou-firmware','0.8.4'), ('pou-sr3-fan','0.2.4'))
 SR3_BIOS = frozenset(('V1.00L12', 'V1.00L27'))
 
 
@@ -22,7 +24,7 @@ def supports_sr3(identity):
             and identity.get('bios_version') in SR3_BIOS)
 
 
-def selection(identity=None):
+def capabilities(identity=None):
     if identity is None:
         identity = {}
         for name in ('product_name', 'product_sku', 'bios_version'):
@@ -34,10 +36,17 @@ def selection(identity=None):
         modules = ['pou_firmware']
         if identity.get('product_sku') == 'CF-SV7HD9VS':
             modules.append('pou_battery')
-        return 'sv7', modules
+        return dict(model='sv7', modules=modules, battery='pou_battery' in modules,
+                    sleep_events=False, maximum_w=None)
     if supports_sr3(identity):
-        return 'sr3', ['pou_sr3_fan', 'pou_battery']
-    return None, []
+        return dict(model='sr3', modules=['pou_sr3_fan', 'pou_battery'], battery=True,
+                    sleep_events=identity['bios_version'] == 'V1.00L27', maximum_w=35)
+    return dict(model=None, modules=[], battery=False, sleep_events=False, maximum_w=None)
+
+
+def selection(identity=None):
+    info = capabilities(identity)
+    return info['model'], info['modules']
 
 
 def run(*args):

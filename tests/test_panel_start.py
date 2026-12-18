@@ -36,7 +36,7 @@ class PanelStartupTests(unittest.TestCase):
             patch.dict(os.environ,{'XDG_CURRENT_DESKTOP':'ubuntu:GNOME'}), \
             patch.object(panel,'show_native',return_value=False), \
             patch.object(Path,'is_dir',return_value=True), \
-            patch.object(panel.Gio.Settings,'new') as settings, \
+            patch.object(panel,'optional_settings') as settings, \
             patch.object(panel.Gio.Settings,'sync'), \
             patch.object(panel.time,'sleep'), \
             patch.object(panel,'initialize_history'), \
@@ -55,5 +55,16 @@ class PanelStartupTests(unittest.TestCase):
             patch.object(panel,'show_native',return_value=False), \
             patch.object(panel,'initialize_history'), \
             patch.object(panel.subprocess,'run') as run:
+            panel.show(autostart=True)
+            run.assert_called_once_with(['systemctl','--user','start','pou-tray.service'],check=True,timeout=10)
+
+    def test_missing_gnome_schema_starts_compatibility_tray(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(panel, 'HIDDEN', Path(directory)/'hidden'), \
+                patch.dict(os.environ, {'XDG_CURRENT_DESKTOP': 'GNOME'}), \
+                patch.object(panel, 'show_native', return_value=False), \
+                patch.object(Path, 'is_dir', return_value=True), \
+                patch.object(panel, 'optional_settings', return_value=None), \
+                patch.object(panel, 'initialize_history'), patch.object(panel.subprocess, 'run') as run:
             panel.show(autostart=True)
             run.assert_called_once_with(['systemctl','--user','start','pou-tray.service'],check=True,timeout=10)

@@ -1,11 +1,18 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from panasonic_on_ubuntu.firmware import fan_rpm
+from panasonic_on_ubuntu.firmware import fan_rpm, status
 
 
 class FanSpeedTests(unittest.TestCase):
+    def test_summary_does_not_probe_unused_tachometer(self):
+        with patch('panasonic_on_ubuntu.firmware.fan_rpm', return_value=2700) as sensor:
+            self.assertEqual(status(names=(), include_rpm=False), {})
+            sensor.assert_not_called()
+            self.assertEqual(status(names=()), {'fan_rpm': 2700})
+
     def test_only_matching_tachometer_is_reported(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

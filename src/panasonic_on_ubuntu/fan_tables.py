@@ -132,6 +132,15 @@ class TemperatureReader:
         self.paths = {}
         self.refresh_at = 0
 
+    def current(self, names):
+        if set(self.paths) != set(names) or time.monotonic() >= self.refresh_at:
+            return False
+        for zone, identity in self.paths.values():
+            info = zone.stat()
+            if (info.st_dev, info.st_ino) != identity:
+                return False
+        return True
+
     def discover(self, names):
         paths = {}
         for zone in THERMAL.glob('thermal_zone*'):
@@ -146,14 +155,10 @@ class TemperatureReader:
 
     def read(self, names):
         try:
-            if set(self.paths)!=set(names) or time.monotonic()>=self.refresh_at:
+            if not self.current(names):
                 self.discover(names)
             result = {}
-            for name,(zone,identity) in self.paths.items():
-                info = zone.stat()
-                if (info.st_dev,info.st_ino)!=identity:
-                    self.discover(names)
-                    return self.read(names)
+            for name,(zone,_) in self.paths.items():
                 value = int((zone/'temp').read_text())/1000
                 if not 0 < value < 110:raise ValueError('Invalid platform temperature')
                 result[name] = value

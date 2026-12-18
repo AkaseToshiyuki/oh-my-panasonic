@@ -1,24 +1,48 @@
-"""Verify rapid slider changes keep the last target; no hardware commands."""
-from panasonic_on_ubuntu.dashboard import App, box
+"""Drive the GTK slider and its worker while replacing hardware commands."""
+import subprocess
+import threading
+from unittest.mock import patch
+
+from panasonic_on_ubuntu.dashboard import App, box, label
 from gi.repository import GLib, Gtk
 
 Gtk.init()
-app=App()
-calls=[]
-def execute(argv, done=None): calls.append((argv,done))
-app.execute=execute
-app.slider(box(),'charge',lambda:80,['mock-battery'],50,100)
-scale=app.scales[('mock-battery',)]
-def wait():
-    loop=GLib.MainLoop()
-    GLib.timeout_add(300,lambda:loop.quit() or False)
+app = App()
+app.message = label()
+parent = box()
+scale = app.slider(parent, '充电上限', lambda: 80, ['mock-battery'], 50, 100)
+reading = parent.get_first_child().get_last_child()
+started = threading.Event()
+release = threading.Event()
+loop = GLib.MainLoop()
+calls = []
+
+
+def write(argv, **kwargs):
+    calls.append(argv[-1])
+    if len(calls) == 1:
+        started.set()
+        if not release.wait(5):
+            return subprocess.CompletedProcess(argv, 1, stderr='Timed out')
+    return subprocess.CompletedProcess(argv, 0)
+
+
+with patch('panasonic_on_ubuntu.dashboard.subprocess.run', side_effect=write), \
+        patch.object(app, 'refresh_once', side_effect=loop.quit) as refresh:
+    scale.set_value(75)
+    assert started.wait(5)
+    try:
+        scale.set_value(80)
+        scale.set_value(90)
+        assert reading.get_label() == '90%'
+        assert calls == ['75'], 'Concurrent slider operations'
+    finally:
+        release.set()
+    GLib.timeout_add_seconds(10, loop.quit)
     loop.run()
-scale.set_value(75);wait()
-assert [x[0][-1] for x in calls]==['75']
-scale.set_value(80);wait()
-scale.set_value(90);wait()
-assert len(calls)==1, 'Concurrent slider operations'
-calls[0][1]()
-assert [x[0][-1] for x in calls]==['75','90'], 'Newest slider target was lost'
-calls[1][1]()
+    refresh.assert_called_once()
+    assert calls == ['75', '90'], calls
+    assert not app.message.get_label()
+    app.updaters[-1]()
+    assert scale.get_value() == 90, 'Stale telemetry replaced the requested value'
 print('GUI_SLIDER_COALESCING_OK')

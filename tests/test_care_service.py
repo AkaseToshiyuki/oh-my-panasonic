@@ -9,13 +9,34 @@ from panasonic_on_ubuntu import care
 
 
 class ServiceTest(unittest.TestCase):
-    def exercise(self, *, supported=True, mode='care', charging=False, recovery_failure=False, capacity=90):
+    def test_idle_wait_keeps_active_leases_and_near_limit_checks_fast(self):
+        output = dict(error='', phase='charging', driver_mode=0,
+                      sample={'capacity': 65}, config={'limit': 85})
+        self.assertEqual(care.poll_interval(output), 9)
+        hold = dict(output, phase='holding', driver_mode=1,
+                    sample={'status':'Not charging', 'watts':0})
+        self.assertEqual(care.poll_interval(hold), 7)
+        self.assertEqual(care.poll_interval(dict(hold, error='lease')), 5)
+        self.assertEqual(care.poll_interval(dict(output, phase='battery')), 9)
+        for change in (dict(phase='maintenance-drain'), dict(driver_mode=2),
+                       dict(phase='holding', driver_mode=1), dict(error='readback'),
+                       dict(sample={'capacity': 80}), dict(sample={'capacity': 85})):
+            self.assertEqual(care.poll_interval({**output, **change}), 5)
+
+    def test_idle_polling_still_checks_the_hardware(self):
+        samples, _, _ = self.exercise(capacity=63, charging=True)
+        self.assertEqual(len(samples), 5)
+        self.assertTrue(all(x['phase'] == 'charging' for x in samples))
+
+    def exercise(self, *, supported=True, mode='care', charging=False, recovery_failure=False, capacity=90,
+                 ac_override='0', caps='0'):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             locations={name:root/name for name in ('CONFIG','STATE','RUNTIME','FIRMWARE','SUPPLIES','LOG_DIR')}
             firmware=locations['FIRMWARE']; firmware.mkdir()
             if supported:
-                for name,value in {'interface_version':'1','mode':'0','ac_override':'0'}.items():
+                for name,value in {'interface_version':'1','mode':'0','ac_override':ac_override,
+                                   'offline_capabilities':caps,'arm_transition':'2'}.items():
                     (firmware/name).write_text(value)
             supplies=locations['SUPPLIES']
             (supplies/'BAT1').mkdir(parents=True); (supplies/'AC').mkdir()
@@ -89,6 +110,20 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(state['request_id'],'test')
         self.assertEqual(observed[-1]['phase'],'system')
         self.assertEqual(observed[-1]['error'],'')
+
+    def test_system_mode_leaves_external_override_alone_and_has_no_pending_hold(self):
+        observed,state,mode=self.exercise(mode='system', ac_override='65', caps='3')
+        self.assertEqual(mode,'0')
+        self.assertNotIn('verification_error',state)
+        self.assertTrue(observed)
+        self.assertTrue(all(x['phase']=='system' and not x['error'] and not x['sleep_hold']
+                            and not x['poweroff_hold'] for x in observed))
+
+    def test_reported_offline_hold_requires_the_live_threshold(self):
+        for capacity, expected in [(79,False),(80,True)]:
+            observed,_,_=self.exercise(capacity=capacity, caps='3')
+            self.assertTrue(observed)
+            self.assertTrue(all(x['sleep_hold']==expected and x['poweroff_hold']==expected for x in observed))
 
     def test_unavailable_control_reports_failure_for_matching_request(self):
         observed,state,_=self.exercise(supported=False)

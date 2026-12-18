@@ -1,7 +1,7 @@
 import io
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from panasonic_on_ubuntu import telemetry
 
 
@@ -40,6 +40,34 @@ class CollectionTests(unittest.TestCase):
         self.assertIn('power_summary', value)
         self.assertEqual(value['errors']['history'], 'read failure')
 
+    def test_home_estimates_and_full_charts_get_separate_history_windows(self):
+        collector = telemetry.Collector()
+        old = {'timestamp': 100, 'batteries': [{'fields': {'capacity': {'value': '41'}}}]}
+        with patch.dict(telemetry.SCOPES, home=('battery', 'care')), \
+                patch.object(telemetry, 'snapshot', return_value={'batteries': []}), \
+                patch('panasonic_on_ubuntu.care.status', return_value={}), \
+                patch.object(telemetry.time, 'time', return_value=8000), \
+                patch.object(telemetry, 'history', side_effect=[[], [old]]) as history:
+            self.assertNotIn('battery_history', collector.collect('home'))
+            self.assertEqual(collector.collect('battery')['battery_history'], [[100, 41]])
+            collector.collect('home')
+            self.assertEqual(history.call_args_list, [call(hours=0.1), call(hours=24)])
+
+    def test_chart_gaps_preserve_independent_readings_and_valid_zero(self):
+        def sample(stamp, capacity, watts):
+            return {'timestamp': stamp, 'batteries': [{'fields': {
+                'capacity': {'value': capacity}, 'status': {'value': 'Charging'}},
+                'metrics': {'battery_power_w': watts}}]}
+        data = {'timestamp': 8000}
+        samples = [sample(7900, 'invalid', 2), sample(7950, '0', float('nan')),
+                   sample(8000, 'NaN', 0), sample(9000, '50', 3)]
+        telemetry.history_points(data, samples)
+        self.assertEqual(data['battery_history'], [[7950, 0]])
+        self.assertEqual(data['charge_power_history'], [[7900, 2], [8000, 0]])
+        samples[0]['batteries'][0]['fields']['status']['value'] = 'Discharging'
+        telemetry.history_points(data, samples)
+        self.assertEqual(data['discharge_power_history'], [[7900, 2], [8000, 0]])
+
     def test_device_failure_is_not_replaced_with_cached_success(self):
         collector = telemetry.Collector()
         with patch.object(telemetry, 'audio', side_effect=[{'available':True}, RuntimeError('disconnected')]):
@@ -67,4 +95,3 @@ class CollectionTests(unittest.TestCase):
             with patch('sys.stdin', io.StringIO(value)), patch.object(telemetry, 'collect') as collect:
                 with self.assertRaises(ValueError):telemetry.stream()
             collect.assert_not_called()
-

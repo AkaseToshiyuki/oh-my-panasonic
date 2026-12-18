@@ -67,3 +67,22 @@ class SessionTests(unittest.TestCase):
         manager.get_name_owner.return_value=None
         self.assertEqual(metrics.bluez_objects(manager),{})
         manager.get_objects.assert_not_called()
+
+    def test_bluetooth_only_unpacks_dashboard_fields(self):
+        device = Mock()
+        device.get_interface_name.return_value = 'org.bluez.Device1'
+        device.get_cached_property.side_effect = {
+            'Paired': Mock(unpack=lambda: True), 'Connected': Mock(unpack=lambda: False),
+            'Alias': None, 'Name': Mock(unpack=lambda: 'Mouse'), 'Icon': None,
+        }.get
+        gatt = Mock()
+        gatt.get_interface_name.return_value = 'org.bluez.GattCharacteristic1'
+        obj = Mock()
+        obj.get_interfaces.return_value = [gatt, device]
+        obj.get_object_path.return_value = '/mouse'
+        manager = Mock()
+        manager.get_objects.return_value = [obj]
+        self.assertEqual(metrics.bluez_objects(manager), {
+            '/mouse': {'org.bluez.Device1': {'Paired': True, 'Connected': False, 'Name': 'Mouse'}}})
+        device.get_cached_property_names.assert_not_called()
+        gatt.get_cached_property.assert_not_called()

@@ -12,11 +12,21 @@ PERFORMANCE = (52, 64, 80, 92, 100)
 QUIET = (20, 30, 50, 76, 100)
 DEFAULT = dict(mode='follow', percent=60, response=6, curve=[40, 50, 66, 82, 100])
 MODES = ('follow', 'standard', 'quiet', 'performance', 'custom', 'manual')
-CPU_GUARD = ((35, 20), (70, 20), (75, 50), (82, 100))
+FULL_SPEED_C = 82
+CPU_GUARD = ((35, 20), (70, 20), (75, 50), (FULL_SPEED_C, 100))
 
 
 def effective_mode(mode, base_profile):
     return ('quiet' if base_profile == 1 else 'standard') if mode == 'follow' else mode
+
+
+def curve_points(values):
+    """Use the controller's slope up to the full-speed override."""
+    points = [(t, v) for t, v in zip(TEMPS, values) if t < FULL_SPEED_C]
+    before = interpolate(FULL_SPEED_C, values)
+    if before < 100:
+        points.append((FULL_SPEED_C, before))
+    return points + [(FULL_SPEED_C, 100), (TEMPS[-1], 100)]
 
 
 def plot(config, base_profile, oem=None, software_quiet=False):
@@ -26,16 +36,14 @@ def plot(config, base_profile, oem=None, software_quiet=False):
     if oem and preset:
         series = [{'label': fan_tables.SENSORS[name], 'points': points}
                   for name, points in oem[preset].items()]
-        points = [(t,v) for t,v in zip(TEMPS,PERFORMANCE) if t < 82] + [(82,100),(85,100)] if mode == 'performance' else CPU_GUARD
+        points = curve_points(PERFORMANCE) if mode == 'performance' else CPU_GUARD
         series.append({'label': 'CPU', 'points': list(points)})
     elif mode in ('custom', 'performance') or mode == 'quiet' and software_quiet:
         values = config['curve'] if mode == 'custom' else PERFORMANCE if mode == 'performance' else QUIET
-        points = list(zip(TEMPS, values))
-        # The control service overrides the smoothed curve at this temperature.
-        points = [p for p in points if p[0] < 82] + [(82, 100), (85, 100)]
-        series = [{'label': 'CPU', 'points': points}]
+        series = [{'label': 'CPU', 'points': curve_points(values)}]
     elif mode == 'manual':
-        series = [{'label': 'CPU', 'points': [(35, config['percent']), (81.9, config['percent']), (82, 100), (85, 100)]}]
+        series = [{'label': 'CPU', 'points': [(TEMPS[0], config['percent']), (FULL_SPEED_C, config['percent']),
+                                             (FULL_SPEED_C, 100), (TEMPS[-1], 100)]}]
     return {'mode': mode, 'editable': mode == 'custom', 'series': series,
             'firmware': not bool(series)}
 
@@ -74,14 +82,45 @@ def interpolate(temp, values):
 class Controller:
     def __init__(self):
         self.filtered = self.stamp = self.mode = None
+        self.last_percent = self.lower_since = None
         self.engaged = False
         self.profile_owned = False
         self.oem = fan_tables.load()
         self.sensor_filtered = {}
         self.temperature_reader = fan_tables.TemperatureReader()
         self.plot_key = self.plot_value = None
+        self.reset_sampling()
+
+    def reset_sampling(self):
+        self.previous_cold = None
+        self.reusable = False
+
+    def cold_sample(self, key, points, temp, now):
+        # Only skip a single EC round trip between two live sensor polls.
+        # CPU temperature and PWM lease renewal always run at full cadence.
+        previous = self.previous_cold
+        if not self.reusable or previous is None:
+            return None
+        self.reusable = False
+        old_key, stamp, cpu, feedback, temperatures = previous
+        if (old_key == key and 0 <= now - stamp < 3 and abs(cpu - temp) <= 4
+                and self.temperature_reader.current(points)):
+            return feedback, temperatures
+        return None
+
+    def remember_cold(self, key, points, temp, now, feedback, sensors):
+        if not all(value < points[name][0][0] - 4 for name, value in sensors.items()):
+            self.reset_sampling()
+            return
+        if self.previous_cold is not None:
+            old_key, stamp, cpu, old_feedback, old_sensors = self.previous_cold
+            self.reusable = (old_key == key and 0 < now - stamp < 5 and abs(cpu - temp) <= 4
+                             and old_feedback == feedback and old_sensors.keys() == sensors.keys()
+                             and all(abs(old_sensors[k] - v) <= 1 for k, v in sensors.items()))
+        self.previous_cold = (key, now, temp, feedback, sensors.copy())
 
     def release(self):
+        self.reset_sampling()
         if self.engaged:
             (FIRMWARE / 'fan_pwm').write_text('0')
             self.engaged = False
@@ -94,7 +133,7 @@ class Controller:
             (FIRMWARE / 'fan_profile').write_text(str(base_profile))
             self.profile_owned = False
 
-    def tick(self, base_profile, performance=False):
+    def tick(self, base_profile, performance=False, light_load=False):
         config = configuration()
         if performance:
             config = {**config, 'mode': 'performance'}
@@ -106,23 +145,33 @@ class Controller:
         self.mode = resolved
         state = {**config, 'available': False, 'error': ''}
         try:
-            state['feedback'] = int((FIRMWARE / 'fan_feedback_percent').read_text())
-            state['available'] = True
-        except (OSError, ValueError):
-            self.restore(base_profile)
-            return state
-        try:
             software_quiet = (FIRMWARE / 'software_quiet_curve').read_text().strip() == '1'
         except OSError:
             software_quiet = False
         oem = self.oem if software_quiet else None
         plot_key = (config['mode'],config['percent'],tuple(config['curve']),base_profile,software_quiet)
+        preset = {'standard': 'normal', 'quiet': 'slow', 'performance': 'fast'}.get(resolved)
+        oem_active = bool(oem and preset)
+        cached = temp = key = None
+        if light_load and oem_active and resolved in ('quiet', 'standard'):
+            temp = int((FIRMWARE / 'package_temperature_c').read_text())
+            if 0 < temp < 55:
+                key = (plot_key, config['response'], config.get('request_id'))
+                # CLOCK_BOOTTIME includes time spent suspended.
+                stamp = time.clock_gettime(time.CLOCK_BOOTTIME)
+                cached = self.cold_sample(key, oem[preset], temp, stamp)
+        if key is None:
+            self.reset_sampling()
+        try:
+            state['feedback'] = cached[0] if cached else int((FIRMWARE / 'fan_feedback_percent').read_text())
+            state['available'] = True
+        except (OSError, ValueError):
+            self.restore(base_profile)
+            return state
         if plot_key != self.plot_key:
             self.plot_value = plot(config,base_profile,oem,software_quiet)
             self.plot_key = plot_key
         state['plot'] = self.plot_value
-        preset = {'standard': 'normal', 'quiet': 'slow', 'performance': 'fast'}.get(resolved)
-        oem_active = bool(oem and preset)
         quiet_curve = software_quiet and (mode == 'quiet' or mode == 'follow' and base_profile == 1)
         if mode == 'follow' and not quiet_curve and not oem_active:
             self.restore(base_profile)
@@ -134,18 +183,21 @@ class Controller:
         if mode in ('quiet', 'standard') and not quiet_curve and not oem_active:
             self.release()
             return state
-        temp = int((FIRMWARE / 'package_temperature_c').read_text())
-        now = time.monotonic()
+        if temp is None:
+            temp = int((FIRMWARE / 'package_temperature_c').read_text())
+        now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        if self.filtered is None or now - self.stamp > 8:
+            self.last_percent = self.lower_since = None
         fraction = 1 if self.filtered is None or now - self.stamp > 8 else 1 - math.exp(-(now - self.stamp) / config['response'])
         if self.filtered is None or now - self.stamp > 8:
             self.filtered = temp
         else:
-            self.filtered += (temp - self.filtered) * (1 - math.exp(-(now - self.stamp) / config['response']))
+            self.filtered += (temp - self.filtered) * fraction
         self.stamp = now
         curve = QUIET if quiet_curve else PERFORMANCE if mode == 'performance' else config['curve']
         level = config['percent'] if mode == 'manual' else interpolate(self.filtered, curve)
         if oem_active:
-            sensors = self.temperature_reader.read(oem[preset])
+            sensors = cached[1] if cached else self.temperature_reader.read(oem[preset])
             state['temperatures'] = sensors
             state['policy_source'] = 'platform-acpr'
             level = interpolate(self.filtered, PERFORMANCE) if resolved == 'performance' else fan_tables.interpolate(self.filtered, CPU_GUARD)
@@ -157,10 +209,21 @@ class Controller:
                 level = max(level, fan_tables.interpolate(filtered, points))
                 if points[-1][1] == 100 and actual >= points[-1][0]:
                     level = 100
-        if temp >= 82:
+        if temp >= FULL_SPEED_C:
             level = 100
         percent = max(20, min(100, (math.ceil(level / 2) if oem_active else round(level / 2)) * 2))
+        if (mode != 'manual' and self.last_percent is not None
+                and 0 < self.last_percent - percent <= 4):
+            if self.lower_since is None:
+                self.lower_since = now
+            if now - self.lower_since < min(6, config['response']):
+                percent = self.last_percent
+        else:
+            self.lower_since = None
         self.engaged = True
         (FIRMWARE / 'fan_pwm').write_text(str(percent))
+        self.last_percent = percent
+        if not cached and key is not None:
+            self.remember_cold(key, oem[preset], temp, stamp, state['feedback'], sensors)
         state['requested'] = percent
         return state

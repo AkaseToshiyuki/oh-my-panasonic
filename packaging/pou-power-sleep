@@ -10,9 +10,21 @@ case "$1" in
         fi
         ;;
     post)
+        guard_resume=false
+        if [ "${SYSTEMD_SLEEP_ACTION:-$2}" = hibernate ] && [ -f /var/lib/oh-my-panasonic/boot-unlock/enabled ]; then
+            # A disk resume can pass through a new EFI guard generation.
+            if timeout 20s /usr/bin/pou-boot-power resume --apply; then
+                guard_resume=true
+            else
+                rm -f -- /run/panasonic-on-ubuntu/boot-power-envelope.json
+            fi
+        fi
         if [ -f "$state" ]; then
             rm -f -- "$state"
-            timeout 20s systemctl start pou-power.service
+            timeout 20s systemctl start pou-power.service || exit $?
+        fi
+        if [ "$guard_resume" = true ]; then
+            systemctl --no-block start pou-boot-power-confirm.service
         fi
         ;;
 esac

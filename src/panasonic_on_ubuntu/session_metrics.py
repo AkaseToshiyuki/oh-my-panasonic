@@ -129,12 +129,24 @@ class DesktopConnections:
 def bluez_objects(manager):
     if not manager.get_name_owner():
         return {}
-    return {obj.get_object_path():{
-        interface.get_interface_name():{
-            name:interface.get_cached_property(name).unpack()
-            for name in interface.get_cached_property_names() or []}
-        for interface in obj.get_interfaces()}
-        for obj in manager.get_objects()}
+    properties = {
+        'org.bluez.Adapter1': ('Powered',),
+        'org.bluez.Device1': ('Paired', 'Connected', 'Alias', 'Name', 'Icon'),
+        'org.bluez.Battery1': ('Percentage',),
+    }
+    objects = {}
+    for obj in manager.get_objects():
+        selected = {}
+        for interface in obj.get_interfaces():
+            name = interface.get_interface_name()
+            if name in properties:
+                selected[name] = {
+                    key: value.unpack() for key in properties[name]
+                    if (value := interface.get_cached_property(key)) is not None
+                }
+        if selected:
+            objects[obj.get_object_path()] = selected
+    return objects
 
 
 class PulseConnection:

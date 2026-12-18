@@ -28,6 +28,54 @@ def repository(points=((3132, 40), (3332, 100))):
 
 
 class FanTableTests(unittest.TestCase):
+    def test_cold_ec_polling_keeps_live_cpu_guard_and_pwm_renewal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            zone = root/'thermal_zone1'
+            zone.mkdir()
+            (zone/'type').write_text('SEN4')
+            (zone/'temp').write_text('32000')
+            (root/'config').write_text('{"mode":"quiet"}')
+            for name, value in {'fan_feedback_percent':20, 'fan_profile':1,
+                                'package_temperature_c':37, 'fan_pwm':0,
+                                'software_quiet_curve':1}.items():
+                (root/name).write_text(str(value))
+            with patch.multiple(fan, FIRMWARE=root, CONFIG=root/'config'), \
+                    patch.object(fan_tables, 'THERMAL', root), \
+                    patch.object(fan_tables, 'load', return_value=fan_tables.parse(repository())), \
+                    patch.object(fan.time, 'clock_gettime') as stamp:
+                controller = fan.Controller()
+                def sample(t, light=True):
+                    stamp.return_value = t
+                    return controller.tick(1, light_load=light)
+                sample(0)
+                sample(2)
+                (root/'fan_pwm').write_text('0')
+                (root/'fan_feedback_percent').write_text('38')
+                self.assertEqual(sample(4)['feedback'], 20)
+                self.assertEqual((root/'fan_pwm').read_text(), '20')
+                self.assertEqual(sample(6)['feedback'], 38)
+                sample(8)
+                (root/'package_temperature_c').write_text('82')
+                (root/'fan_feedback_percent').write_text('70')
+                hot = sample(10)
+                self.assertEqual((hot['requested'], hot['feedback']), (100, 70))
+                (root/'package_temperature_c').write_text('37')
+                sample(12)
+                sample(14)
+                (zone/'temp').write_text('62000')
+                self.assertEqual(sample(16, False)['requested'], 100)
+                (zone/'temp').write_text('32000')
+                sample(18)
+                sample(20)
+                (zone/'temp').write_text('63000')
+                self.assertEqual(sample(300)['requested'], 100)
+                (zone/'temp').write_text('38000')
+                sample(302)
+                sample(304)
+                (zone/'temp').write_text('64000')
+                self.assertEqual(sample(306)['requested'], 100)
+
     def test_cached_sensor_keeps_reading_live_temperature_and_rejects_replacement(self):
         with tempfile.TemporaryDirectory() as folder,patch.object(fan_tables,'THERMAL',Path(folder)):
             zone=Path(folder)/'thermal_zone0';zone.mkdir()
@@ -69,6 +117,14 @@ class FanTableTests(unittest.TestCase):
         self.assertEqual(fan.plot(fan.DEFAULT, 1, tables)['mode'], 'quiet')
         self.assertEqual(fan.plot(fan.DEFAULT, 0, tables)['mode'], 'standard')
         self.assertTrue(fan.plot({**fan.DEFAULT, 'mode': 'standard'}, 0)['firmware'])
+
+    def test_plot_uses_control_slope_until_the_full_speed_override(self):
+        for mode, values in [('custom', fan.DEFAULT['curve']), ('performance', fan.PERFORMANCE),
+                             ('quiet', fan.QUIET)]:
+            with self.subTest(mode=mode):
+                view = fan.plot({**fan.DEFAULT, 'mode': mode}, 0, software_quiet=True)
+                points = view['series'][0]['points']
+                self.assertEqual(points[-3:], [(82, fan.interpolate(82, values)), (82, 100), (85, 100)])
 
     def test_manual_plot_tracks_slider_and_hot_override(self):
         view = fan.plot({**fan.DEFAULT, 'mode': 'manual', 'percent': 44}, 0)

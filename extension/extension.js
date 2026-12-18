@@ -1,5 +1,5 @@
 import St from 'gi://St';
-import {fmt} from './readings.js';
+import {fmt, wifiSummary, bluetoothSummary, audioSummary, presetLabel, powerSummary} from './readings.js';
 import {FaceConsent} from './face.js';
 import {CompactStatus} from './statusbar.js';
 import {TouchpadIndicator} from './touchpad.js';
@@ -22,7 +22,6 @@ const label = (text, style = '') => new St.Label({text: String(text), style_clas
 const modes = {'balanced': '均衡', 'power-saver': '省电', 'performance': '性能'};
 const fanName = value => ({0: '标准自动曲线', 1: '静音自动曲线'}[value] ?? '不可用');
 const fanPolicy = data => ({standard:'标准',quiet:'静音',performance:'性能曲线',custom:'自定义曲线',manual:'手动输出'}[data.power?.fan?.mode] ?? fanName(data.firmware?.fan_profile));
-const cpuModes = {system:'系统管理',eco:'极致省电',balanced:'日常均衡',performance:'性能',adaptive:'温控性能',boost:'增强性能'};
 function axisMax(series, fixed) {
     const peak = series.reduce((max, p) => Math.max(max, p[1]), 0);
     if (fixed && peak <= fixed) return fixed;
@@ -96,10 +95,13 @@ export default class Panasonic extends Extension {
         this.leaveMode();
     }
     enableControls() {
-        this.displaySettings = new Gio.Settings({schema_id:'org.gnome.settings-daemon.plugins.power'});
-        this.alive = true; this.hidden = false; this.data = {}; this.previous = null; this.updaters = [];
-        this.loading = false; this.refreshPending = false; this.timer = 0;
-        this.cpuPoints = []; this.rxPoints = []; this.txPoints = []; this.sources = new Set(); this.processes = new Set();
+        const schema = Gio.SettingsSchemaSource.get_default()?.lookup('org.gnome.settings-daemon.plugins.power', true);
+        this.displaySettings = schema?.has_key('ambient-enabled') ? new Gio.Settings({settings_schema: schema}) : null;
+        this.alive = true; this.hidden = false; this.data = {}; this.updaters = [];
+        this.menuSession = null;
+        this.timer = 0;
+        this.previousNetwork = null;
+        this.rxPoints = []; this.txPoints = []; this.sources = new Set(); this.processes = new Set();
         this.button = new PanelMenu.Button(0, 'Oh My Panasonic');
         const top = box(false, 'pou-panel-box');
         this.touchpadIndicator=new TouchpadIndicator(()=>this.syncIndicator());
@@ -118,13 +120,17 @@ export default class Panasonic extends Extension {
             if (this.timer) GLib.Source.remove(this.timer);
             this.timer = 0;
             if (open) {
+                this.menuSession = {loading: false, pending: false};
                 this.refresh();
                 this.timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
                     this.refresh(); return GLib.SOURCE_CONTINUE;
                 });
-            } else this.stopTelemetry();
+            } else {
+                this.menuSession = null;
+                this.stopTelemetry();
+            }
         });
-        this.dbus = Gio.DBusExportedObject.wrapJSObject(XML, {Show: () => this.show(), Hide: () => this.hide(), Open: page => {this.show(); this.page(page); this.button.menu.open();}, SetBrightness: p => this.setScreenPercent(p), GetBrightness: () => this.screenPercent() ?? -1, Inspect: () => JSON.stringify({ready: !!this.data.timestamp, page: this.route, visible: !this.hidden, errors: this.data.errors ?? {}, readout: this.percent.text, readoutItems: this.compact?.items ?? [], touchpadActive: this.touchpadIndicator?.area.visible ?? false, version: '0.23.9', sections: ['battery','network','bluetooth','audio','power','touchpad','display']})});
+        this.dbus = Gio.DBusExportedObject.wrapJSObject(XML, {Show: () => this.show(), Hide: () => this.hide(), Open: page => {this.show(); this.page(page); this.button.menu.open();}, SetBrightness: p => this.setScreenPercent(p), GetBrightness: () => this.screenPercent() ?? -1, Inspect: () => JSON.stringify({ready: !!this.data.timestamp, page: this.route, visible: !this.hidden, errors: this.data.errors ?? {}, readout: this.percent.text, readoutItems: this.compact?.items ?? [], touchpadActive: this.touchpadIndicator?.area.visible ?? false, version: this.metadata['version-name'], sections: ['battery','network','bluetooth','audio','power','touchpad','display']})});
         this.dbus.export(Gio.DBus.session, '/io/github/panasonic_on_ubuntu/Panel');
         this.owner = Gio.bus_own_name_on_connection(Gio.DBus.session, BUS, Gio.BusNameOwnerFlags.NONE, null, null);
         this.page('home'); this.watchBattery();
@@ -216,46 +222,75 @@ export default class Panasonic extends Extension {
         });
     }
     async refresh() {
-        if (!this.alive || !this.button.menu.isOpen) return;
-        if (this.loading) { this.refreshPending = true; return; }
-        this.loading = true;
+        const session = this.menuSession;
+        if (!session || !this.alive || !this.button.menu.isOpen) return;
+        if (session.loading) {
+            session.pending = true;
+            return;
+        }
+        session.loading = true;
         const scope = this.route;
         try {
             const data = JSON.parse(await this.collectTelemetry(scope));
-            if (!this.alive) return;
-            if (!this.button.menu.isOpen) return;
-            if (scope !== this.route) { this.refreshPending = true; return; }
-            const old = this.previous;
-            if (old && data.timestamp > old.timestamp) {
-                const elapsed = data.timestamp-old.timestamp;
-                const total = (data.system?.cpu_total ?? 0)-(old.system?.cpu_total ?? 0);
-                if (total > 0 && data.system && old.system) this.cpuPoints.push([data.timestamp, Math.max(0,Math.min(100,100*(1-((data.system.cpu_idle-old.system.cpu_idle)/total))))]);
-                for (const [key, points] of [['rx_bytes',this.rxPoints],['tx_bytes',this.txPoints]]) {
-                    const now = data.network?.[key]; const prior = old.network?.[key];
-                    if (now != null && prior != null && now >= prior && data.network.interface === old.network.interface) points.push([data.timestamp,(now-prior)/elapsed/1024]);
-                }
-                for (const points of [this.cpuPoints,this.rxPoints,this.txPoints]) while(points.length && points[0][0] < data.timestamp-300) points.shift();
+            if (session !== this.menuSession) return;
+            if (scope !== this.route) {
+                session.pending = true;
+                return;
             }
+            if (data.network) this.updateNetworkRates(data.network, data.timestamp);
             if (data.power?.timestamp != null && data.power.timestamp < this.data.power?.timestamp)
                 data.power = this.data.power;
-            this.previous = data; this.data = data;
+            this.data = data;
             this.update();
-        } catch(e) { if (this.alive && this.button.menu.isOpen) this.message(`状态刷新失败：${e.message}`); }
-        finally {
-            this.loading = false;
-            if (this.refreshPending) { this.refreshPending = false; this.refresh(); }
+        } catch (error) {
+            if (session === this.menuSession && scope === this.route)
+                this.message(`状态刷新失败：${error.message}`);
+        } finally {
+            session.loading = false;
+            if (session === this.menuSession && session.pending) {
+                session.pending = false;
+                this.refresh();
+            }
         }
+    }
+    updateNetworkRates(network, timestamp) {
+        const previous = this.previousNetwork;
+        const elapsed = previous ? timestamp - previous.timestamp : 0;
+        const continuous = previous && network.interface && network.interface === previous.interface
+            && elapsed > 0 && elapsed <= 300;
+        for (const [key, points] of [['rx_bytes', this.rxPoints], ['tx_bytes', this.txPoints]]) {
+            const current = network[key];
+            if (!continuous || !Number.isFinite(current) || !Number.isFinite(previous[key]) || current < previous[key]) {
+                points.length = 0;
+                continue;
+            }
+            while (points.length && points[0][0] < timestamp - 300)
+                points.shift();
+            points.push([timestamp, (current - previous[key]) / elapsed / 1024]);
+        }
+        this.previousNetwork = {timestamp, interface: network.interface, rx_bytes: network.rx_bytes, tx_bytes: network.tx_bytes};
     }
     battery() { return this.data.battery?.batteries?.[0]; }
     value(key) { return this.battery()?.fields?.[key]?.value; }
     metric(key) { return this.battery()?.metrics?.[key]; }
-    update() { this.updating = true; for(const rows of this.groups??[])rows.forEach(r=>r.show()); for (const update of this.updaters) update(); this.updating = false; }
+    update() {
+        this.updating = true;
+        try {
+            for (const rows of this.groups ?? [])
+                rows.forEach(row => row.show());
+            for (const update of this.updaters)
+                update();
+        } finally {
+            this.updating = false;
+        }
+    }
     message(text) { if(this.errorLabel) { this.errorLabel.text = text.slice(0,250); this.errorLabel.visible = !!text; } }
     async action(argv) {
+        const button = this.button;
         this.message('正在应用…');
         try {
             const output = await this.run(argv);
-            if (!this.alive) return;
+            if (!this.alive || this.button !== button) return;
             if (argv[1] === '/usr/libexec/pou-control' && argv[2] === 'cpu' && output.trim()) {
                 const power = JSON.parse(output);
                 if (power.timestamp >= (this.data.power?.timestamp ?? 0)) this.data.power = power;
@@ -263,7 +298,7 @@ export default class Panasonic extends Extension {
             }
             this.message('已应用'); await this.refresh();
         }
-        catch(e) { if(this.alive) {this.message(e.message); Main.notifyError('Oh My Panasonic：操作未完成', e.message.slice(0,400));} }
+        catch(e) { if(this.alive && this.button === button) {this.message(e.message); Main.notifyError('Oh My Panasonic：操作未完成', e.message.slice(0,400));} }
     }
     control(...args) {
         const helper = args[0] === 'battery' && ['full','system','care'].includes(args[1]) ? '/usr/libexec/pou-adjust' : '/usr/libexec/pou-control';
@@ -274,7 +309,19 @@ export default class Panasonic extends Extension {
     text(getter, style = 'pou-subtitle', parent = this.body) { const item = this.bind(label('',style),getter); item.clutter_text.line_wrap=true;item.clutter_text.ellipsize=Pango.EllipsizeMode.NONE;parent.add_child(item); return item; }
     stat(title, getter, parent = this.body) { const row=box(false,'pou-row'); const name=label(title,'pou-key'); name.x_expand=true; row.add_child(name); const value=this.bind(label('','pou-value'),()=>fmt(getter())); row.add_child(value); parent.add_child(row); this.updaters.push(()=>{row.visible=!!value.text;}); }
     actionButton(title, action, parent=this.body, dynamic=null) { const btn=new St.Button({label:title,style_class:'pou-button',can_focus:true,x_expand:true}); btn.connect('clicked',action); parent.add_child(btn); if(dynamic) this.updaters.push(()=>{btn.label=dynamic();}); return btn; }
-    nav(title, icon, detail, page) { const btn=new St.Button({style_class:'pou-row',can_focus:true,x_expand:true}); const row=box(false); row.add_child(new St.Icon({icon_name:icon,icon_size:20})); const texts=box(); texts.add_child(label(title,'pou-value')); texts.add_child(this.bind(label('','pou-subtitle'),()=>fmt(detail()))); row.add_child(texts); row.add_child(new St.Icon({icon_name:'go-next-symbolic',icon_size:16})); btn.set_child(row); btn.connect('clicked',()=>this.page(page)); this.body.add_child(btn); }
+    nav(title, icon, detail, page) {
+        const button = new St.Button({style_class: 'pou-row pou-nav', can_focus: true, x_expand: true});
+        const row = box(false, 'pou-nav-content');
+        row.add_child(new St.Icon({icon_name: icon, icon_size: 20}));
+        const texts = box();
+        texts.add_child(label(title, 'pou-value'));
+        texts.add_child(this.bind(label('', 'pou-subtitle'), () => fmt(detail())));
+        row.add_child(texts);
+        row.add_child(new St.Icon({icon_name: 'go-next-symbolic', icon_size: 16}));
+        button.set_child(row);
+        button.connect('clicked', () => this.page(page));
+        this.body.add_child(button);
+    }
     chart(title, getter, unit, max=null, second=null) {
         const heading=this.text(()=>title);
         const latest = label('', 'pou-value');
@@ -315,7 +362,20 @@ export default class Panasonic extends Extension {
         }
         this.updaters.push(()=>{row.visible=row.get_children().some(c=>c.visible);});
     }
-    list(getter, render) { const target=box();this.body.add_child(target);let previous='';this.updaters.push(()=>{const items=getter();const signature=JSON.stringify(items);if(signature===previous)return;previous=signature;target.destroy_all_children();if(!items.length)target.add_child(label('暂无设备或记录','pou-subtitle'));for(const item of items)render(item,target);}); }
+    list(getter, render) {
+        const target = box();
+        this.body.add_child(target);
+        let previous;
+        this.updaters.push(() => {
+            const items = getter();
+            const signature = JSON.stringify(items);
+            if (signature === previous) return;
+            previous = signature;
+            target.destroy_all_children();
+            target.visible = items.length > 0;
+            for (const item of items) render(item, target);
+        });
+    }
     slider(title, getter, argv, minimum=0, maximum=100, suffix='') {
         const row = box(false, 'pou-row');
         const name = label(title, 'pou-key'), reading = label('', 'pou-value');
@@ -323,19 +383,20 @@ export default class Panasonic extends Extension {
         row.add_child(name); row.add_child(reading); this.body.add_child(row);
         const slider = new Slider.Slider(0);
         this.body.add_child(slider);
+        const button = this.button;
         let pending = null, sending = false, dragging = false, syncing = false, destroyed = false, lastWrite = 0;
         const send = async () => {
             if (sending) return;
             sending = true;
             try {
-                while (pending !== null && this.alive) {
+                while (pending !== null && this.alive && this.button === button) {
                     const value = pending;
                     pending = null;
                     await this.run([...argv, String(value) + suffix]);
                 }
             } catch (e) {
                 pending = null;
-                if (this.alive) Main.notifyError('操作未完成', e.message.slice(0,400));
+                if (this.alive && this.button === button) Main.notifyError('操作未完成', e.message.slice(0,400));
             } finally {
                 sending = false;
                 lastWrite = Date.now() / 1000;
@@ -445,16 +506,27 @@ export default class Panasonic extends Extension {
         this.route = ['home','battery','network','bluetooth','audio','power','touchpad','display'].includes(route)?route:'home';
         this.body.destroy_all_children();this.updaters=[];this.groups=[];
         const titles={home:'Oh My Panasonic',battery:'电源与电池',network:'Wi-Fi 与网络',bluetooth:'蓝牙设备',audio:'声音与设备',power:'电源策略',touchpad:'触控板',display:'显示与亮度'};
-        const header=box(false,'pou-header'); if(this.route!=='home'){const back=this.actionButton('‹',()=>this.page('home'),header);back.x_expand=false;back.width=36;}header.add_child(label(titles[this.route],'pou-title'));this.body.add_child(header);
+        const header = box(false, 'pou-header');
+        if (this.route !== 'home') {
+            const back = new St.Button({style_class: 'pou-button', can_focus: true,
+                accessible_name: '返回主菜单', child: new St.Icon({icon_name: 'go-previous-symbolic', icon_size: 16})});
+            back.connect('clicked', () => this.page('home'));
+            header.add_child(back);
+        }
+        header.add_child(label(titles[this.route], 'pou-title'));
+        this.body.add_child(header);
         if(this.route==='home') {
             const card=box(true,'pou-card');this.body.add_child(card);this.text(()=>fmt(this.value('capacity'),'%'),'pou-hero',card);this.text(()=>fmt(this.data.power_summary?.status),'pou-subtitle',card);this.meter(()=>this.value('capacity')==null?null:Number(this.value('capacity')),card);
             this.updaters.push(()=>{card.visible=card.get_children().some(c=>c.visible);});
             this.nav('电源与电池','battery-good-symbolic',()=>this.data.power_summary?.summary??'读取中','battery');
-            this.nav('Wi-Fi','network-wireless-symbolic',()=>this.data.network?.connected?`${this.data.network.ssid}  ${signal(this.data.network.signal)} ${this.data.network.signal}%`:this.data.network?.enabled?'未连接':'已关闭','network');
-            this.nav('蓝牙','bluetooth-active-symbolic',()=>this.data.bluetooth?.enabled?`已开启 · ${(this.data.bluetooth.devices??[]).filter(d=>d.connected).length} 台已连接`:'已关闭','bluetooth');
-            this.nav('声音','audio-volume-high-symbolic',()=>{const d=this.data.audio?.sinks?.find(s=>s.default);return d?`${d.mute?'已静音':`${d.volume}%`} · ${d.name}`:'服务不可用';},'audio');
-            this.nav('电源策略','power-profile-balanced-symbolic',()=>[fmt(modes[this.data.system?.profile]),fmt(fanPolicy(this.data))].filter(Boolean).join(' · '),'power');
-            this.nav('触控板','input-touchpad-symbolic',()=>this.data.system?.pad_active?'圆形滚动已开启':'圆形滚动未开启','touchpad');
+            this.nav('Wi-Fi','network-wireless-symbolic',()=>wifiSummary(this.data.network),'network');
+            this.nav('蓝牙','bluetooth-active-symbolic',()=>bluetoothSummary(this.data.bluetooth),'bluetooth');
+            this.nav('声音','audio-volume-high-symbolic',()=>audioSummary(this.data.audio),'audio');
+            this.nav('电源策略', 'power-profile-balanced-symbolic', () => [
+                powerSummary(this.data.power, modes[this.data.system?.profile]),
+                fmt(fanPolicy(this.data)),
+            ].filter(Boolean).join(' · '), 'power');
+            this.nav('触控板','input-touchpad-symbolic',()=>this.data.system?.pad_active == null ? '' : this.data.system.pad_active ? '圆形滚动已开启' : '圆形滚动未开启','touchpad');
             this.nav('显示与亮度','display-brightness-symbolic',()=>fmt(this.screenPercent(),'%'),'display');
         } else if(this.route==='battery') {
             this.text(()=>fmt(this.value('capacity'),'%'),'pou-hero');
@@ -473,10 +545,13 @@ export default class Panasonic extends Extension {
                 ['',()=>this.control('battery',this.data.care?.config?.mode==='system'?'care':'system'),
                     ()=>this.data.care?.config?.mode==='system'?'使用软件电源管理':'恢复系统电池管理']]);
             this.text(()=>this.data.care?.error||'');
+            this.text(()=>this.data.care?.last_offline||'');
+            this.text(()=>this.data.care?.offline_notice||'');
             const careRows=this.body.get_children().slice(careStart);this.groups.push(careRows);
             this.updaters.push(()=>{if(!this.data.care?.supported)careRows.forEach(r=>r.hide());});
             this.chart('电量趋势 · 最近 24 小时 · 纵轴 0–100%',()=>this.data.battery_history??[],'%',100);
             this.text(()=>{const points=this.data.battery_history??[];return points.length>1?`${new Date(points[0][0]*1000).toLocaleTimeString()} → ${new Date(points.at(-1)[0]*1000).toLocaleTimeString()}`:'';});
+            this.chart('电池放电功率 W · 最近 1 小时',()=>this.data.discharge_power_history??[],'W');
             this.chart('电池充电功率 W · 最近 1 小时',()=>this.data.charge_power_history??[],'W');
             this.stat('满充容量',()=>fmt(this.metric('energy_full_wh'),' Wh'));
             this.stat('设计容量',()=>fmt(this.metric('energy_full_design_wh'),' Wh'));
@@ -485,31 +560,38 @@ export default class Panasonic extends Extension {
             this.stat('电池循环次数',()=>this.metric('cycle_count')??'');
             this.stat('电池温度',()=>this.metric('temperature_c')==null?'':fmt(this.metric('temperature_c'),' °C'));
         } else if(this.route==='network') {
-            this.text(()=>this.data.network?.ssid??'未连接','pou-title');
-            this.actionButton('',()=>this.control('wifi',this.data.network?.enabled?'off':'on'),this.body,()=>this.data.network?.enabled?'关闭 Wi-Fi':'开启 Wi-Fi');
+            this.text(()=>this.data.network?.available ? this.data.network.ssid || wifiSummary(this.data.network) : '', 'pou-title');
+            this.buttons([['',()=>this.control('wifi',this.data.network.enabled?'off':'on'),
+                ()=>this.data.network?.enabled?'关闭 Wi-Fi':'开启 Wi-Fi',()=>this.data.network?.available]]);
             this.stat('信号',()=>this.data.network?.connected&&Number.isFinite(this.data.network?.signal)?`${signal(this.data.network.signal)}  ${this.data.network.signal}%`:'');
             this.stat('频率',()=>fmt(this.data.network?.frequency,' MHz'));
             this.stat('链路速率',()=>fmt(this.data.network?.rate_mbps,' Mbps'));
             this.stat('IPv4',()=>this.data.network?.addresses?.join(', ')||'—');this.stat('网关',()=>this.data.network?.gateway??'—');
-            this.stat('下载速率',()=>this.rxPoints.length?fmt(Math.round(this.rxPoints.at(-1)[1]),' KB/s'):'');
-            this.stat('上传速率',()=>this.txPoints.length?fmt(Math.round(this.txPoints.at(-1)[1]),' KB/s'):'');
+            this.stat('下载速率',()=>this.rxPoints.length?fmt(Math.round(this.rxPoints.at(-1)[1]),' KiB/s'):'');
+            this.stat('上传速率',()=>this.txPoints.length?fmt(Math.round(this.txPoints.at(-1)[1]),' KiB/s'):'');
             this.stat('无线省电',()=>this.data.peripherals?.devices?.filter(d=>d.kind==='wifi').map(d=>d.value==='on'?'已开启':'低延迟').join('、')||'未提供');
             this.chart('最近 5 分钟流量 · 绿色下载 / 蓝色上传',()=>this.rxPoints,'KiB/s',null,()=>this.txPoints);
-            this.text(()=> '附近网络 · 最近扫描结果');
+            this.text(()=>this.data.network?.nearby?.length ? '附近网络' : '');
             this.list(()=>this.data.network?.nearby??[],(n,p)=>{const r=box(false,'pou-row');const l=label(n.name);l.x_expand=true;r.add_child(l);r.add_child(label(`${n.secure?'▣ ':''}${signal(n.signal)} ${n.signal}%`,'pou-subtitle'));p.add_child(r);});
             this.buttons([['连接网络…',()=>{this.button.menu.close();this.launch(['/usr/bin/pou','gui','network']);}],['有线 / VPN',()=>this.settings('network')]]);
         } else if(this.route==='bluetooth') {
-            this.actionButton('',()=>this.control('bluetooth',this.data.bluetooth?.enabled?'off':'on'),this.body,()=>this.data.bluetooth?.enabled?'关闭蓝牙':'开启蓝牙');
+            this.buttons([['',()=>this.control('bluetooth',this.data.bluetooth.enabled?'off':'on'),
+                ()=>this.data.bluetooth?.enabled?'关闭蓝牙':'开启蓝牙',()=>this.data.bluetooth?.available]]);
             this.stat('适配器',()=>this.data.bluetooth?.available?'已检测到':'不可用');
             this.list(()=>this.data.bluetooth?.devices??[],(d,p)=>{const c=box(true,'pou-card');c.add_child(label(d.name,'pou-value'));c.add_child(label(`${d.connected?'已连接':'已配对 · 未连接'}${d.battery!=null?` · 电量 ${d.battery}%`:''}`,'pou-subtitle'));if(d.battery!=null){const a=createPlot(100,true);a.points=[[0,d.battery]];c.add_child(a);}p.add_child(c);});
             this.actionButton('连接、配对与管理设备',()=>{this.button.menu.close();this.launch(['/usr/bin/pou','gui','bluetooth']);});
         } else if(this.route==='audio') {
             const output=()=>this.data.audio?.sinks?.find(s=>s.default);const input=()=>this.data.audio?.sources?.find(s=>s.default);
-            this.text(()=>output()?.name??'没有输出设备','pou-value');this.slider('输出音量',()=>output()?.volume,['/usr/bin/pactl','set-sink-volume','@DEFAULT_SINK@'],0,100,'%');
-            this.actionButton('',()=>this.action(['/usr/bin/pou','audio','mute','toggle']),this.body,()=>output()?.mute?'取消扬声器静音':'扬声器静音');
+            this.text(()=>this.data.errors?.audio ? '声音服务暂时无法连接'
+                : this.data.audio?.available && !this.data.audio.sinks?.length && !this.data.audio.sources?.length
+                    ? '没有检测到音频设备' : '');
+            this.text(()=>output()?.name,'pou-value');this.slider('输出音量',()=>output()?.volume,['/usr/bin/pactl','set-sink-volume','@DEFAULT_SINK@'],0,100,'%');
+            this.buttons([['',()=>this.action(['/usr/bin/pou','audio','mute','toggle']),
+                ()=>output()?.mute?'取消扬声器静音':'扬声器静音',output]]);
             this.list(()=>this.data.audio?.sinks??[],(d,p)=>this.actionButton(`${d.default?'✓ ':''}${d.name}`,()=>this.action(['/usr/bin/pou','audio','output',String(d.id)]),p));
-            this.text(()=>input()?.name??'没有输入设备','pou-value');this.slider('麦克风音量',()=>input()?.volume,['/usr/bin/pactl','set-source-volume','@DEFAULT_SOURCE@'],0,100,'%');
-            this.actionButton('',()=>this.action(['/usr/bin/pou','audio','mic-mute','toggle']),this.body,()=>input()?.mute?'取消麦克风静音':'麦克风静音');
+            this.text(()=>input()?.name,'pou-value');this.slider('麦克风音量',()=>input()?.volume,['/usr/bin/pactl','set-source-volume','@DEFAULT_SOURCE@'],0,100,'%');
+            this.buttons([['',()=>this.action(['/usr/bin/pou','audio','mic-mute','toggle']),
+                ()=>input()?.mute?'取消麦克风静音':'麦克风静音',input]]);
             this.list(()=>this.data.audio?.sources??[],(d,p)=>this.actionButton(`${d.default?'✓ ':''}${d.name}`,()=>this.action(['/usr/bin/pou','audio','input',String(d.id)]),p));
         } else if(this.route==='power') {
             const sample=()=>this.data.power?.stale?null:this.data.power?.sample;
@@ -523,17 +605,22 @@ export default class Panasonic extends Extension {
             this.stat('含空闲平均频率',()=>fmt(sample()?.average_mhz,' MHz'));
             this.stat('CPU 活跃',()=>fmt(sample()?.busy_percent,'%'));
             this.stat('内存占用',()=>fmt(this.data.system?.memory_percent,'%'));
-            this.chart('平台功耗 W · 最近 5 分钟',()=>this.data.power?.history?.filter(p=>Number.isFinite(p[4])).map(p=>[p[0],p[4]])??[],'W');
-            this.chart('CPU 功率 W · 最近 5 分钟',()=>this.data.power?.history?.map(p=>[p[0],p[1]])??[],'W');
-            this.chart('忙碌频率 MHz · 最近 5 分钟',()=>this.data.power?.history?.map(p=>[p[0],p[2]])??[],'MHz');
+            const series = column => () => {
+                const rows = this.data.power?.history;
+                return Array.isArray(rows) ? rows.map(row => [row?.[0], row?.[column]]) : [];
+            };
+            this.chart('平台功耗 W · 最近 5 分钟', series(4), 'W');
+            this.chart('CPU 功率 W · 最近 5 分钟', series(1), 'W');
+            this.chart('忙碌频率 MHz · 最近 5 分钟', series(2), 'MHz');
             this.stat('风扇转速',()=>this.data.firmware?.fan_rpm==null?'未知':fmt(this.data.firmware.fan_rpm,' RPM'));
             const presets=()=>this.data.power?.presets??{};
-            const presetName=key=>presets()[key]?.label??cpuModes[key];
+            const presetName = key => presetLabel(this.data.power, key);
             const presetButtons=keys=>keys.map(key=>[presetName(key),()=>this.control('cpu',key),()=>`${presetName(key)}${presets()[key]?.pl1?` ${presets()[key].pl1} W`:''}`,()=>key==='system'?Object.keys(presets()).length>0:!!presets()[key]]);
             this.stat('CPU 预设',()=>Object.keys(presets()).length?presetName(this.data.power?.mode):'');
             this.buttons(presetButtons(['eco','balanced','performance']));
             this.buttons(presetButtons(['adaptive','boost','system']));
             this.stat('本档可用长期上限',()=>['adaptive','boost'].includes(this.data.power?.mode)?fmt(this.data.power.maximum_w,' W'):'');
+            this.stat('功耗调节',()=>this.data.power?.limit_reason||'');
             this.stat('当前长期限值',()=>fmt(this.data.power?.pl1_w,' W'));
             this.stat('当前短时限值',()=>fmt(this.data.power?.pl2_w,' W'));
             this.stat('处理器长期上限',()=>fmt(this.data.power?.processor_limits?.pl1_w,' W'));
@@ -584,38 +671,50 @@ export default class Panasonic extends Extension {
             this.groups.push(opticalRows);
             this.updaters.push(()=>{if(!d().supported&&!d().error)opticalRows.forEach(r=>r.hide());});
         } else if(this.route==='touchpad') {
-            this.stat('圆形滚动',()=>this.data.system?.pad_active?'正在运行':'未启用');
+            this.stat('圆形滚动',()=>this.data.system?.pad_active == null ? '' : this.data.system.pad_active ? '正在运行' : '未启用');
             this.buttons([['开启',()=>this.control('enable')],['恢复原生',()=>this.control('disable')]]);
-            this.actionButton('灵敏度与滚动方向',()=>{this.button.menu.close();this.launch(['/usr/bin/pou','gui']);});
+            this.actionButton('灵敏度与滚动方向',()=>{this.button.menu.close();this.launch(['/usr/bin/pou','gui','touchpad']);});
             this.actionButton('指针速度与轻触',()=>this.settings('mouse'));
         } else if(this.route==='display') {
             this.brightnessSlider();
-            const automatic = this.actionButton('', () => {
-                const enabled = this.displaySettings.get_boolean('ambient-enabled');
-                this.displaySettings.set_boolean('ambient-enabled', !enabled);
-            });
-            const updateAutomatic = () => {
-                automatic.label = '自动亮度　' + (this.displaySettings.get_boolean('ambient-enabled') ? '开' : '关');
-            };
-            this.displaySettings.connectObject('changed::ambient-enabled', updateAutomatic, automatic);
-            updateAutomatic();
+            if (this.displaySettings) {
+                const automatic = this.actionButton('', () => {
+                    const enabled = this.displaySettings.get_boolean('ambient-enabled');
+                    this.displaySettings.set_boolean('ambient-enabled', !enabled);
+                });
+                const updateAutomatic = () => {
+                    automatic.label = '自动亮度　' + (this.displaySettings.get_boolean('ambient-enabled') ? '开' : '关');
+                };
+                this.displaySettings.connectObject('changed::ambient-enabled', updateAutomatic, automatic);
+                updateAutomatic();
+            }
             this.actionButton('夜灯与显示设置',()=>{this.button.menu.close();this.launch(['/usr/bin/pou','gui','display']);});
         }
         this.errorLabel=label('','pou-error');this.errorLabel.clutter_text.line_wrap=true;this.errorLabel.hide();this.body.add_child(this.errorLabel);
         if (this.route === 'home') {
-            const footer = box(false, 'pou-actions');
+            const footer = box(false, 'pou-actions pou-power-footer');
             this.body.add_child(footer);
             const system = SystemActions.getDefault();
-            for (const [title, method, capability] of [
-                ['挂起', 'activateSuspend', 'can-suspend'], ['关机', 'activatePowerOff', 'can-power-off'],
-                ['重启', 'activateRestart', 'can-restart'],
-            ]) {
+            const systemButton = (title, method, capability) => {
                 const button = this.actionButton(title, () => {
                     this.button.menu.close();
                     system[method]();
                 }, footer);
                 system.bind_property(capability, button, 'reactive', GObject.BindingFlags.SYNC_CREATE);
-            }
+            };
+            systemButton('睡眠', 'activateSuspend', 'can-suspend');
+            this.actionButton('休眠', () => {
+                this.button.menu.close();
+                Gio.DBus.system.call('org.freedesktop.login1', '/org/freedesktop/login1',
+                    'org.freedesktop.login1.Manager', 'Hibernate', new GLib.Variant('(b)', [true]),
+                    null, Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION, -1, null,
+                    (bus, result) => {
+                        try { bus.call_finish(result); }
+                        catch (error) { Main.notifyError('未能休眠', error.message); }
+                    });
+            }, footer);
+            systemButton('关机', 'activatePowerOff', 'can-power-off');
+            systemButton('重启', 'activateRestart', 'can-restart');
             this.actionButton('进入面板', () => { this.button.menu.close(); this.launch(['/usr/bin/pou','gui']); }, footer);
         }
         this.update();
@@ -623,6 +722,7 @@ export default class Panasonic extends Extension {
     }
     launch(argv) { try { Gio.Subprocess.new(argv,Gio.SubprocessFlags.NONE); } catch(e) {this.message(e.message);} }
     disableControls() {
+        this.menuSession = null;
         this.transitionCheck=0;
         this.alive=false;if(this.timer)GLib.Source.remove(this.timer);this.timer=0;
         this.stopTelemetry();

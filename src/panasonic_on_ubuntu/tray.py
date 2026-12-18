@@ -11,10 +11,15 @@ import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('AyatanaAppIndicator3', '0.1')
 from gi.repository import Gtk, GLib, AyatanaAppIndicator3 as AppIndicator
-from .battery import snapshot
+from .battery import history, snapshot
+from .care import status as care_status
 from .firmware import status as firmware_status
 from .desktop import backlight
+from .optical import status as optical_status
+from .power import status as power_status
+from .power_summary import describe
 from .readings import text as reading
+from .statusbar import icon_enabled
 
 
 def query(argv):
@@ -111,7 +116,8 @@ class Tray:
         self.settings(self.menu, '全部系统设置', None)
         self.item(self.menu, '刷新状态', self.update)
         self.menu.append(Gtk.SeparatorMenuItem())
-        for title,argv in [('挂起',['systemctl','suspend']),('关机',['gnome-session-quit','--power-off']),
+        for title,argv in [('睡眠',['systemctl','suspend']),('休眠',['systemctl','hibernate']),
+                           ('关机',['gnome-session-quit','--power-off']),
                            ('重启',['gnome-session-quit','--reboot'])]:
             self.command(self.menu,title,argv)
         self.item(self.menu,'进入面板',lambda:self.open_app(['/usr/bin/pou','gui']))
@@ -177,17 +183,20 @@ class Tray:
         def worker():
             try:
                 data = snapshot()
-                from .battery import history
                 samples = history(hours=0.1)
                 values = {name: query(args) for name, args in {
-                    'pad': ['systemctl', 'is-active', 'pou-wheelpad.service'],
+                    'pad': ['systemctl', 'show', '--value', '--property=ActiveState', 'pou-wheelpad.service'],
                     'volume': ['wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@'],
                     'mic': ['wpctl', 'get-volume', '@DEFAULT_AUDIO_SOURCE@'],
                     'wifi': ['nmcli', 'radio', 'wifi'],
                     'bluetooth': ['bluetoothctl', 'show'],
                 }.items()}
-                values['battery_samples'] = samples
-                values['compact'] = self.compact.collect(data)
+                values['care'] = care_status()
+                values['display'] = describe(data, values['care'], samples)
+                values['power'] = power_status()
+                values['optical'] = optical_status()
+                values['pad_icon'] = values['pad'] == 'active' and icon_enabled()
+                values['compact'] = self.compact.collect(data, power=values['power'])
                 from . import power_profiles
                 try:
                     values['profile'] = power_profiles.get_active()
@@ -199,7 +208,8 @@ class Tray:
                     values['brightness'] = round((monitor['value'] - monitor['min']) * 100 / (monitor['max'] - monitor['min']))
                 except Exception:
                     values['brightness'] = None
-                GLib.idle_add(self.apply_status, data, values, firmware_status())
+                firmware = firmware_status(names=('fan_profile', 'power_limits_enabled'), include_rpm=False)
+                GLib.idle_add(self.apply_status, data, values, firmware)
             except Exception:
                 GLib.idle_add(self.failed_update)
         threading.Thread(target=worker, daemon=True).start()
@@ -212,13 +222,11 @@ class Tray:
 
     def apply_status(self, data, values, fw):
         self.busy = False
-        from .care import status as care_status
-        care=care_status()
+        care = values['care']
         self.battery_mode=care.get('config',{}).get('mode')
         self.battery_management.set_label('使用软件电源管理' if self.battery_mode=='system' else '恢复系统电池管理')
         source=data.get('power_input',{})
-        from .power_summary import describe
-        display = describe(data,care,values.get('battery_samples', []))
+        display = values['display']
         self.supply.set_label(display['source'])
         self.charge_status.set_label(display['status'])
         watts = ('充电功率 · '+display['charge_power'] if display['charge_power'] else
@@ -230,23 +238,19 @@ class Tray:
         input_power = source.get('input_label', '')
         self.input_power.set_label('实时输入功率 · '+input_power if input_power else '')
         self.input_power.set_visible(bool(input_power))
-        self.readout(self.care, '电池保养', ' · '.join(filter(None, (reading(care.get('label')), reading(care.get('config',{}).get('limit'),'%')))))
+        self.readout(self.care, '电池保养', ' · '.join(filter(None, (reading(care.get('label')), reading(care.get('config',{}).get('limit'),'%'), care.get('offline_notice')))))
         if data['batteries']:
             b = data['batteries'][0]
             capacity = b['fields']['capacity']['value']
             percent = str(int(float(capacity))) + '%' if capacity is not None else ''
-            status = b['fields']['status']['value']
-            state = {'Charging': '充电中', 'Discharging': '放电中', 'Full': '已充满', 'Not charging': '未充电'}.get(status, status or '未知')
             text = ' · '.join(filter(None,(percent,display['summary'])))
             self.summary.set_label(text)
         else:
             self.summary.set_label('未检测到电池')
-        from .statusbar import icon_enabled
-        self.indicator.set_icon_full('pou-touchpad-symbolic' if values.get('pad')=='active' and icon_enabled() else 'pou-empty-symbolic',self.summary.get_label())
+        self.indicator.set_icon_full('pou-touchpad-symbolic' if values['pad_icon'] else 'pou-empty-symbolic',self.summary.get_label())
         self.indicator.set_label(values.get('compact',''), '')
         current = values['profile']
-        from .power import status as power_status
-        power = power_status()
+        power = values['power']
         system_managed = power.get('mode', 'system') == 'system'
         self.readout(self.profile, '系统电源', {'balanced': '均衡', 'performance': '性能', 'power-saver': '省电'}.get(current))
         self.profile.set_visible(system_managed)
@@ -259,7 +263,9 @@ class Tray:
             preset = presets.get(value)
             item.set_visible(bool(preset) or value == 'system' and bool(presets))
             item.set_label((preset.get('label',label) if preset else label) + (f" {preset['pl1']} W" if preset else ''))
-        self.pad.set_label('圆形滚动：' + ('运行中' if values['pad'] == 'active' else '未启用'))
+        self.readout(self.pad, '圆形滚动', {'active': '运行中', 'inactive': '未启用',
+                                      'failed': '服务异常', 'activating': '正在启动',
+                                      'deactivating': '正在停止'}.get(values['pad']))
         active_fan = power.get('fan', {})
         name = {'custom':'自定义曲线','performance':'性能曲线','manual':'手动输出'}.get(active_fan.get('mode'),{0:'标准自动曲线',1:'静音自动曲线'}.get(fw['fan_profile'],''))
         feedback = active_fan.get('feedback')
@@ -268,8 +274,7 @@ class Tray:
         for item in self.fan_actions:
             item.set_sensitive(fw['fan_profile'] in (0, 1))
         self.readout(self.limits,'固件动态功率限制',{0: '关闭', 1: '开启'}.get(fw['power_limits_enabled']))
-        from .optical import status as optical_status
-        optical = optical_status()
+        optical = values['optical']
         self.readout(self.optical,'光驱',('已供电' if optical['powered'] else '已断电') if optical['supported'] else None)
         self.readout(self.volume,'输出',values['volume'].replace('Volume:', '音量').replace('[MUTED]', '（静音）'))
         self.readout(self.mic,'麦克风','已静音' if '[MUTED]' in values['mic'] else '开启' if values['mic'] else None)

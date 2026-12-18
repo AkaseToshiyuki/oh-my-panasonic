@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 const source=await readFile(new URL('../extension/statusbar-format.js',import.meta.url),'utf8');
-const {selection,cpuSample,cpuPercent,memoryPercent,powerValues,batteryValues,render}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+const {selection,needsPowerSample,needsPolling,cpuSample,cpuPercent,memoryPercent,powerValues,batteryValues,render}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
 assert.deepEqual(selection(null),['battery']);
 assert.deepEqual(selection([]),[]);
 assert.deepEqual(selection(['cpu','cpu','bad','battery','remaining','cpu_power','memory','temperature']),['cpu','battery','remaining','cpu_power','memory']);
@@ -17,6 +17,12 @@ for(const [now,mono] of [[113,51],[101,59],[101,49],[97,51]])assert.deepEqual(po
 const battery={IsPresent:true,State:2,EnergyRate:10,Energy:30,Percentage:85,TimeToEmpty:0};
 const data=batteryValues(k=>battery[k]);
 assert.equal(data.remaining,10800);
+assert.equal(needsPolling(['remaining'], data), false);
+assert.equal(needsPolling(['remaining'], {}), false);
+assert.equal(needsPolling(['remaining'], {energy: 30}), true);
+assert.equal(needsPolling(['cpu', 'remaining'], data), true);
+assert.equal(needsPowerSample(['cpu', 'remaining'], data), false);
+assert.equal(needsPowerSample(['platform_power', 'remaining'], data), true);
 assert.equal(render(['battery','remaining','battery_power','cpu','cpu_power'],{...data,cpu:20,cpu_power:0}),'85% · 剩余 3h · 放电 10.0W · CPU 20.0% · CPU 0.0W');
 battery.State=1;
 assert.equal(render(['remaining','battery_power'],batteryValues(k=>battery[k])),'充电 10.0W');
@@ -53,3 +59,71 @@ assert.deepEqual(visiblePoints({...parsed,points:[]}),[]);
 for(const multi of [null,{}, {...triple.multi,fingers:4}, {...triple.multi,points:[[0,-1]]}, {...triple.multi,click:'3'}])
     assert.throws(()=>parseState(JSON.stringify({...frame,multi})));
 console.log('Touchpad frame validation and gesture rendering checks passed');
+
+const readings = await readFile(new URL('../extension/readings.js', import.meta.url), 'utf8');
+const {wifiSummary, bluetoothSummary, audioSummary, presetLabel, powerSummary} = await import(
+    'data:text/javascript;base64,' + Buffer.from(readings).toString('base64'));
+assert.equal(wifiSummary({}), '');
+assert.equal(wifiSummary({available: true}), '');
+assert.equal(wifiSummary({available: true, enabled: false}), '已关闭');
+assert.equal(wifiSummary({available: true, connected: true, ssid: 'Test', signal: null}), 'Test');
+assert.equal(wifiSummary({available: true, connected: true, signal: 0}), '已连接 · 0%');
+assert.equal(bluetoothSummary({available: false, enabled: false}), '');
+assert.equal(bluetoothSummary({available: true}), '');
+assert.equal(bluetoothSummary({available: true, enabled: true, devices: [{connected: true}]}), '已开启 · 1 台已连接');
+assert.equal(audioSummary(null), '');
+assert.equal(audioSummary({sinks: [{default: true, volume: 0, name: 'Speaker'}]}), '0% · Speaker');
+const sr3 = {mode: 'adaptive', presets: {adaptive: {label: '最高性能'}}};
+assert.equal(powerSummary(sr3, '性能'), '最高性能');
+assert.equal(presetLabel(sr3, 'adaptive'), powerSummary(sr3, '性能'));
+assert.equal(powerSummary({mode: 'adaptive'}, '性能'), '温控性能');
+assert.equal(powerSummary({mode: 'system'}, '省电'), '省电');
+assert.equal(powerSummary(null, null), '');
+
+// Load the real controller without constructing GNOME actors or contacting the desktop.
+const extension = await readFile(new URL('../extension/extension.js', import.meta.url), 'utf8');
+const controller = extension.replace(/^import .*;$/gm, '').replace('extends Extension', 'extends Object');
+const {default: Panel} = await import('data:text/javascript;base64,' + Buffer.from(controller).toString('base64'));
+const panel = new Panel();
+const requests = [];
+const messages = [];
+Object.assign(panel, {
+    alive: true, button: {menu: {isOpen: true}}, data: {}, route: 'home',
+    rxPoints: [], txPoints: [], updaters: [],
+    collectTelemetry: () => new Promise((resolve, reject) => requests.push({resolve, reject})),
+    message: text => messages.push(text),
+});
+const reopen = () => { panel.menuSession = {loading: false, pending: false}; };
+for (const staleError of [true, false]) {
+    reopen();
+    const old = panel.refresh();
+    await panel.refresh();
+    reopen();
+    const current = panel.refresh();
+    const stale = requests.shift();
+    if (staleError) stale.reject(new Error('cancelled'));
+    else stale.resolve('{"timestamp":1}');
+    await old;
+    assert.equal(panel.menuSession.loading, true);
+    assert.notEqual(panel.data.timestamp, 1);
+    assert.equal(requests.length, 1);
+    requests.shift().resolve('{"timestamp":2}');
+    await current;
+    assert.equal(panel.data.timestamp, 2);
+    assert.deepEqual(messages, []);
+}
+const reading = (time, iface, bytes) =>
+    panel.updateNetworkRates({interface: iface, rx_bytes: bytes, tx_bytes: bytes}, time);
+reading(1, 'wifi0', 0);
+reading(2, 'wifi0', 1024);
+assert.deepEqual(panel.rxPoints, [[2, 1]]);
+reading(3, 'wifi1', 2048);
+assert.deepEqual(panel.rxPoints, []);
+reading(4, 'wifi1', 0);
+assert.deepEqual(panel.txPoints, []);
+reading(400, 'wifi1', 9000);
+assert.deepEqual(panel.rxPoints, []);
+panel.updaters = [() => { throw new Error('unavailable widget'); }];
+assert.throws(() => panel.update(), /unavailable widget/);
+assert.equal(panel.updating, false);
+console.log('Menu session isolation, device summaries and network counters passed');

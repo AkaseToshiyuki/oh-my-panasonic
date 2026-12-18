@@ -1,5 +1,6 @@
 """Read-only live desktop metrics. Network names stay in the local session."""
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -15,6 +16,7 @@ from .power import status as power_status
 from .optical import status as optical_status
 from .peripherals import status as peripheral_status
 from .power_profiles import current_or_none
+from .proc_metrics import cpu_counters, memory_usage
 
 
 def network():
@@ -80,8 +82,8 @@ def audio():
 
 
 def system():
-    cpu = [int(v) for v in Path('/proc/stat').read_text().splitlines()[0].split()[1:9]]
-    mem = {parts[0].rstrip(':'): int(parts[1]) for line in Path('/proc/meminfo').read_text().splitlines() if len(parts := line.split()) >= 2}
+    total_ticks, idle_ticks = cpu_counters()
+    memory_kib, memory_percent = memory_usage()
     temperatures = []
     for zone in Path('/sys/class/thermal').glob('thermal_zone*'):
         try:
@@ -96,9 +98,11 @@ def system():
                               GLib.Variant('(ss)', ('org.freedesktop.systemd1.Unit', 'ActiveState')),
                               None, Gio.DBusCallFlags.NO_AUTO_START, 1500, None)
         pad_active = reply.unpack()[0] == 'active'
-    except GLib.Error:
-        pad_active = False
-    return {'cpu_total': sum(cpu), 'cpu_idle': cpu[3] + cpu[4], 'memory_total_gb': round(mem['MemTotal']/1048576, 1), 'memory_percent': round((1-mem['MemAvailable']/mem['MemTotal'])*100), 'temperature': max(temperatures) if temperatures else None, 'profile': current_or_none(), 'pad_active': pad_active}
+    except GLib.Error as exc:
+        missing = Gio.DBusError.get_remote_error(exc) in (
+            'org.freedesktop.DBus.Error.UnknownObject', 'org.freedesktop.systemd1.NoSuchUnit')
+        pad_active = False if missing else None
+    return {'cpu_total': total_ticks, 'cpu_idle': idle_ticks, 'memory_total_gb': round(memory_kib/1048576, 1), 'memory_percent': round(memory_percent), 'temperature': max(temperatures) if temperatures else None, 'profile': current_or_none(), 'pad_active': pad_active}
 
 
 def optical():
@@ -140,31 +144,46 @@ SCOPES = {
 
 
 def history_points(data, samples):
+    from .power_summary import number
     points = []
     charge_points = []
+    discharge_points = []
     for sample in samples:
-        if sample['batteries']:
-            b = sample['batteries'][0]
-            value = b['fields']['capacity']['value']
-            if value is not None:
-                points.append([sample['timestamp'], float(value)])
-            if data['timestamp']-3600 <= sample['timestamp'] <= data['timestamp']:
-                watts = b.get('metrics',{}).get('battery_power_w')
-                status = b['fields'].get('status',{}).get('value')
-                if watts is not None and status in ('Charging','Full','Discharging','Not charging'):
-                    charge_points.append([sample['timestamp'], watts if status=='Charging' else 0])
+        packs = sample.get('batteries')
+        stamp = sample.get('timestamp')
+        if not packs or not isinstance(stamp, (float, int)) or not data['timestamp']-86400 <= stamp <= data['timestamp']:
+            continue
+        battery = packs[0]
+        fields = battery.get('fields', {})
+        capacity = number(fields, 'capacity')
+        if capacity is not None and 0 <= capacity <= 100:
+            points.append([stamp, capacity])
+        if stamp >= data['timestamp'] - 3600:
+            watts = battery.get('metrics', {}).get('battery_power_w')
+            status = fields.get('status', {}).get('value')
+            if isinstance(watts, (float, int)) and math.isfinite(watts) and status in ('Charging','Full','Discharging','Not charging'):
+                charge_points.append([stamp, abs(watts) if status == 'Charging' else 0])
+                discharge_points.append([stamp, abs(watts) if status == 'Discharging' else 0])
     stride = max(1, (len(points)+179)//180)
     data['battery_history'] = points[::stride]
     if points and data['battery_history'][-1] != points[-1]:
         data['battery_history'].append(points[-1])
     data['charge_power_history'] = charge_points
+    data['discharge_power_history'] = discharge_points
 
 
 class Collector:
     """Collect only visible sections; retain history in the panel between refreshes."""
     def __init__(self):
-        self.samples = None
-        self.history_at = 0
+        self.history_cache = {}
+
+    def cached_history(self, hours):
+        now = time.monotonic()
+        cached = self.history_cache.get(hours)
+        if cached is None or not 0 <= now - cached[0] < 30:
+            cached = (now, history(hours=hours))
+            self.history_cache[hours] = cached
+        return cached[1]
 
     def collect(self, scope='all'):
         if scope != 'all' and scope not in SCOPES:
@@ -180,7 +199,8 @@ class Collector:
         for name in functions if scope == 'all' else SCOPES[scope]:
             try:
                 if name == 'firmware' and scope != 'all':
-                    data[name] = firmware_status(names=('fan_profile', 'power_limits_enabled'))
+                    names = ('fan_profile', 'power_limits_enabled') if scope == 'power' else ('fan_profile',)
+                    data[name] = firmware_status(names=names, include_rpm=scope in ('power', 'fan'))
                 else:
                     data[name] = functions[name]()
             except Exception as exc:
@@ -188,12 +208,10 @@ class Collector:
                 data['errors'][name] = str(exc)[:200]
         if scope in ('all', 'home', 'battery'):
             from .power_summary import describe
-            now = time.monotonic()
             try:
-                if self.samples is None or not 0 <= now-self.history_at < 30:
-                    self.samples = history()
-                    self.history_at = now
-                samples = self.samples
+                # The home menu only estimates remaining time over five minutes.
+                # Battery charts need the full day, including after a page change.
+                samples = self.cached_history(0.1 if scope == 'home' else 24)
             except Exception as exc:
                 samples = []
                 data['errors']['history'] = str(exc)[:200]

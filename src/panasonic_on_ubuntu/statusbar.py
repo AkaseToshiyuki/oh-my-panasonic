@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+from .proc_metrics import cpu_counters, memory_usage
 
 OPTIONS = (
     ('battery', '电池电量'), ('cpu', 'CPU 占用率'),
@@ -63,31 +64,22 @@ class FallbackReadout:
     def __init__(self):
         self.previous = None
 
-    def collect(self, snapshot):
-        from .power import status
+    def collect(self, snapshot, power=None):
         from .power_summary import number
         items = load();values = {};charging = False
         if 'cpu' in items:
             try:
-                with Path('/proc/stat').open() as stream:
-                    counters = [int(n) for n in stream.readline().split()[1:9]]
-                current = (sum(counters), counters[3]+counters[4])
+                current = cpu_counters()
                 if self.previous:
                     total,idle = (a-b for a,b in zip(current,self.previous))
                     if total>0 and 0<=idle<=total:values['cpu']=100*(1-idle/total)
                 self.previous=current
-            except (OSError,ValueError,IndexError):self.previous=None
+            except (OSError,ValueError):self.previous=None
         else:self.previous=None
         if 'memory' in items:
             try:
-                info={line.split(':')[0]:int(line.split()[1]) for line in Path('/proc/meminfo').read_text().splitlines()}
-                if info['MemTotal']>0:values['memory']=100*(1-info['MemAvailable']/info['MemTotal'])
+                _, values['memory'] = memory_usage()
             except (OSError,ValueError,KeyError):pass
-        if any(k in items for k in ('cpu_power','platform_power','temperature','remaining')):
-            power=status()
-            if not power.get('stale'):
-                sample=power.get('sample') or {}
-                values.update(cpu_power=sample.get('watts'),platform_power=sample.get('platform_w'),temperature=sample.get('temperature'))
         battery=(snapshot.get('batteries') or [{}])[0];fields=battery.get('fields',{})
         values['battery']=number(fields,'capacity')
         energy=number(fields,'energy_now')
@@ -96,7 +88,7 @@ class FallbackReadout:
         values['discharging']=state=='Discharging'
         watts=battery.get('metrics',{}).get('battery_power_w')
         if state in ('Charging','Discharging'):values['battery_power']=abs(watts) if watts is not None else None
-        if state=='Discharging':
+        if 'remaining' in items and state=='Discharging':
             seconds=number(fields,'time_to_empty_now')
             if not seconds or seconds<0:
                 for unit,rate in (('energy','power'),('charge','current')):
@@ -104,6 +96,16 @@ class FallbackReadout:
                     if amount and speed:
                         seconds=3600*amount/abs(speed);break
             values['remaining']=seconds
+        needs_estimate = ('remaining' in items and (values['energy'] or 0) > 0
+                          and (values.get('remaining') or 0) <= 0)
+        if needs_estimate or any(k in items for k in ('cpu_power', 'platform_power', 'temperature')):
+            if power is None:
+                from .power import status
+                power = status()
+            if not power.get('stale'):
+                sample = power.get('sample') or {}
+                values.update(cpu_power=sample.get('watts'), platform_power=sample.get('platform_w'),
+                              temperature=sample.get('temperature'))
         return render(items,values,charging)
 
 

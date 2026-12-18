@@ -45,12 +45,17 @@ class Networks:
                 item=(device,ap,connected,kind)
                 if key not in entries or (connected,ap.get_strength())>(entries[key][2],entries[key][1].get_strength()):entries[key]=item
         ordered=sorted(entries.values(),key=lambda x:(not x[2],-x[1].get_strength(),title(x[1])))
-        signature=tuple((d.get_path(),a.get_path(),a.get_strength(),active,kind) for d,a,active,kind in ordered)+(bool(self.task),self.client.wireless_get_enabled())
+        signature=tuple((d.get_path(),a.get_path(),a.get_strength(),active,kind) for d,a,active,kind in ordered)+(bool(self.task),bool(devices),self.client.wireless_get_enabled())
         if signature==self.signature:return
         self.signature=signature
         while self.rows.get_first_child():self.rows.remove(self.rows.get_first_child())
         if not self.task:
-            self.status.set_label('请选择网络' if ordered else 'Wi-Fi 已关闭' if not self.client.wireless_get_enabled() else '暂无附近网络，请刷新')
+            if not devices:
+                self.status.set_label('未检测到 Wi-Fi 适配器')
+            elif not self.client.wireless_get_enabled():
+                self.status.set_label('Wi-Fi 已关闭')
+            else:
+                self.status.set_label('请选择网络' if ordered else '暂无附近网络，请刷新')
         for device,ap,active,kind in ordered[:30]:
             row=Gtk.Box(spacing=10)
             name=Gtk.Label(label=title(ap),xalign=0,wrap=True,hexpand=True)

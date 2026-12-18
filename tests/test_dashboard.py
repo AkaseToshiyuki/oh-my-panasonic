@@ -1,0 +1,75 @@
+import unittest
+from unittest.mock import Mock
+
+from panasonic_on_ubuntu.dashboard import App, chart_points
+
+
+class DashboardTests(unittest.TestCase):
+    def test_brightness_without_session_bus_does_not_block_other_controls(self):
+        app, parent = Mock(), Mock()
+        app.get_dbus_connection.return_value = None
+        App.brightness_control(app, parent)
+        parent.append.assert_not_called()
+
+    def test_old_chart_rows_preserve_available_columns(self):
+        rows = [[1, 0], [2, 8, 2200], None, [], [3, 9, None, 60, 14], [4, float('nan')]]
+        self.assertEqual(chart_points(rows), [[1, 0], [2, 8], [3, 9]])
+        self.assertEqual(chart_points(rows, 2), [[2, 2200]])
+        self.assertEqual(chart_points(rows, 4), [[3, 14]])
+
+    def setUp(self):
+        self.app = App()
+        self.app.stack = Mock()
+        self.app.stack.get_visible_child_name.return_value = 'network'
+        self.app.message = Mock()
+
+    def sample(self, stamp, rx, tx=0, interface='wifi0'):
+        self.app.apply({'timestamp': stamp, 'network': {
+            'interface': interface, 'rx_bytes': rx, 'tx_bytes': tx}})
+
+    def test_pages_without_network_keep_history_and_baseline(self):
+        self.sample(1, 0)
+        self.sample(2, 1024)
+        self.app.stack.get_visible_child_name.return_value = 'battery'
+        self.app.apply({'timestamp': 3, 'scope': 'battery'})
+        self.app.stack.get_visible_child_name.return_value = 'network'
+        self.sample(4, 5120)
+        self.assertEqual(self.app.rx_points, [[2, 1], [4, 2]])
+        self.assertEqual(self.app.tx_points, [[2, 0], [4, 0]])
+
+    def test_device_loss_change_and_clock_gaps_clear_rates(self):
+        for stamp, interface in ((3, None), (3, 'wifi1'), (303, 'wifi0'), (1, 'wifi0'), (2, 'wifi0')):
+            with self.subTest(stamp=stamp, interface=interface):
+                self.sample(1, 0)
+                self.sample(2, 1024, 512)
+                self.sample(stamp, 2048, 1024, interface)
+                self.assertEqual(self.app.rx_points, [])
+                self.assertEqual(self.app.tx_points, [])
+
+    def test_missing_or_reset_counter_only_breaks_that_direction(self):
+        self.sample(1, 0)
+        self.sample(2, 1024, 1024)
+        self.sample(3, 0, 2048)
+        self.assertEqual(self.app.rx_points, [])
+        self.assertEqual(self.app.tx_points, [[2, 1], [3, 1]])
+        self.sample(4, 512, None)
+        self.sample(5, 512, 3072)
+        self.assertEqual(self.app.rx_points, [[4, .5], [5, 0]])
+        self.assertEqual(self.app.tx_points, [])
+
+    def test_five_minute_window_includes_boundary(self):
+        self.sample(0, 0)
+        self.sample(1, 1024)
+        self.sample(301, 1024)
+        self.assertEqual(self.app.rx_points, [[1, 1], [301, 0]])
+        self.sample(302, 2048)
+        self.assertEqual(self.app.rx_points, [[301, 0], [302, 1]])
+        self.app.apply({'timestamp': 303, 'network': {}})
+        self.assertIsNone(self.app.net_previous)
+        self.assertEqual(self.app.rx_points, [])
+
+    def test_failed_widget_refresh_does_not_block_user_input(self):
+        self.app.page_updates['network'] = [Mock(side_effect=RuntimeError('widget'))]
+        with self.assertRaisesRegex(RuntimeError, 'widget'):
+            self.app.render_values()
+        self.assertFalse(self.app.updating)

@@ -8,6 +8,19 @@ from panasonic_on_ubuntu.battery import snapshot, save_sample, history, database
 
 
 class BatteryTests(unittest.TestCase):
+    def test_one_invalid_or_future_row_does_not_hide_valid_history(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_STATE_HOME=tmp):
+            now = int(time.time())
+            valid = {'timestamp': now - 10, 'batteries': []}
+            save_sample(valid)
+            with database() as conn:
+                conn.executemany('INSERT INTO samples VALUES (?, ?)', [
+                    (now - 6, '{"batteries":[{"fields":{"status":null}}]}'),
+                    (now - 5, '{"batteries":[{"fields":{"model_name":"BAT1"}}]}'),
+                    (now - 4, '{'), (now - 3, 'null'), (now - 2, '{"batteries":[null]}'),
+                    (now - 1, '{"batteries":[{"fields":[]}]}'), (now + 300, '{"batteries":[]}')])
+            self.assertEqual(history(), [valid])
+
     def test_unplugged_and_removed_battery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

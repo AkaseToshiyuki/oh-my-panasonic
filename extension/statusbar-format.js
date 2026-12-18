@@ -1,9 +1,16 @@
 export const KEYS = ['battery','cpu','remaining','battery_power','cpu_power','platform_power','temperature','memory'];
-export const POLLED = ['cpu','cpu_power','platform_power','temperature','memory','remaining'];
 export function selection(items) {
     return Array.isArray(items) ? [...new Set(items.filter(k => KEYS.includes(k)))].slice(0,5) : ['battery'];
 }
 const finite = n => typeof n === 'number' && Number.isFinite(n);
+export function needsPowerSample(items, battery) {
+    return items.some(key => ['cpu_power', 'platform_power', 'temperature'].includes(key))
+        || (items.includes('remaining') && !(battery.remaining > 0) && finite(battery.energy) && battery.energy > 0);
+}
+
+export function needsPolling(items, battery) {
+    return items.includes('cpu') || items.includes('memory') || needsPowerSample(items, battery);
+}
 export function cpuSample(text) {
     const values = text.split('\n')[0].trim().split(/\s+/);
     if (values.shift() !== 'cpu') return null;

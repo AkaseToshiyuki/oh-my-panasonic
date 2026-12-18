@@ -364,6 +364,13 @@ def initialize():
         'pl1_w':35,'pl2_w':55,'baseline_pl1_w':28,'baseline_pl2_w':55,'initialization':result})
     publish('awaiting-health')
 
+def resume_from_disk():
+    if not (STORE/'enabled').exists():return
+    # Firmware updates this fixed-size record while the OS image is on disk.
+    with (DIRECTORY/'state.bin').open('rb') as state_file:
+        os.posix_fadvise(state_file.fileno(),0,0,os.POSIX_FADV_DONTNEED)
+    initialize()
+
 def confirm():
     if not (STORE/'enabled').exists():return
     state,backup=state_checked()
@@ -413,13 +420,13 @@ def removal_check():
 
 def main():
     p=argparse.ArgumentParser(description='Oh My Panasonic 可恢复启动功耗控制')
-    p.add_argument('action',choices=('status','enable','disable','initialize','confirm','removal-check','repair-backup','adopt-mirror','cleanup-after-firmware-change'),nargs='?',default='status')
+    p.add_argument('action',choices=('status','enable','disable','initialize','resume','confirm','removal-check','repair-backup','adopt-mirror','cleanup-after-firmware-change'),nargs='?',default='status')
     p.add_argument('--apply',action='store_true');a=p.parse_args()
     if a.action=='status':
         print((RUNTIME/'boot-unlock.json').read_text() if (RUNTIME/'boot-unlock.json').exists() else '{"phase":"disabled"}');return
     if not a.apply:p.print_help();return
     if os.geteuid()!=0:raise SystemExit('需要 root 权限')
-    actions={'cleanup-after-firmware-change':cleanup_after_firmware_change,'repair-backup':repair_backup,'adopt-mirror':adopt_mirror,'enable':enable,'disable':disable,'initialize':initialize,'confirm':confirm_when_ready,'removal-check':removal_check}
+    actions={'cleanup-after-firmware-change':cleanup_after_firmware_change,'repair-backup':repair_backup,'adopt-mirror':adopt_mirror,'enable':enable,'disable':disable,'initialize':initialize,'resume':resume_from_disk,'confirm':confirm_when_ready,'removal-check':removal_check}
     try:
         if a.action == 'confirm':
             confirm_when_ready(locked=True)

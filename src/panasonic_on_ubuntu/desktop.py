@@ -8,6 +8,15 @@ PANEL = 'io.github.panasonic_on_ubuntu.Panel'
 PANEL_PATH = '/io/github/panasonic_on_ubuntu/Panel'
 
 
+def optional_settings(schema_id, *keys):
+    """GSettings aborts the process when a schema or binding key is absent."""
+    source = Gio.SettingsSchemaSource.get_default()
+    schema = source.lookup(schema_id, True) if source else None
+    if schema is None or not all(schema.has_key(key) for key in keys):
+        return None
+    return Gio.Settings.new(schema_id)
+
+
 def screen_percent(percent=None):
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
     args = None if percent is None else GLib.Variant('(i)', (percent,))

@@ -126,6 +126,22 @@ class CareTest(unittest.TestCase):
         self.assertEqual(policy.tick(request,battery(90),1,now+5),1)
         self.assertNotIn('maintenance_phase',policy.state)
 
+    def test_cancel_applies_only_to_the_requested_action(self):
+        for action, state, expected in [
+            ('cancel-full', {'maintenance_phase':'full','maintenance_started':100}, 'maintenance-full'),
+            ('cancel-maintenance', {'override_until':1000}, 'full'),
+        ]:
+            with self.subTest(action=action):
+                policy = Policy(state)
+                policy.tick(config(action=action, request_id='cancel'), battery(90), 0, 105)
+                self.assertEqual(policy.phase, expected)
+
+    def test_disabled_interval_ends_only_scheduled_maintenance(self):
+        for origin, expected in [('scheduled', 'holding'), ('manual', 'maintenance-full')]:
+            policy = Policy({'maintenance_phase':'full', 'maintenance_started':100, 'maintenance_origin':origin})
+            policy.tick(config(maintenance_days=0), battery(90), 0, 110)
+            self.assertEqual(policy.phase, expected)
+
     def test_system_mode_always_releases(self):
         policy=Policy({'maintenance_phase':'drain','override_until':99999})
         self.assertEqual(policy.tick(config(mode='system'),battery(90,ac=False),2,200),0)

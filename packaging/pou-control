@@ -76,12 +76,12 @@ def main():
                     return
             raise RuntimeError('风扇服务未确认此设置')
     if args[0] in ('battery', 'battery-limit', 'battery-interval'):
-        from panasonic_on_ubuntu.care import CONFIG, DEFAULT, FIRMWARE as BATTERY_FW, RUNTIME, config_valid, load, read
+        from panasonic_on_ubuntu.care import FIRMWARE as BATTERY_FW, RUNTIME, config_valid, load, load_config, read
         if read(BATTERY_FW/'interface_version') != '1' and args != ['battery','system']:
             raise RuntimeError('本机没有已验证的电池控制模块')
         BASE.mkdir(mode=0o755, exist_ok=True)
         with private_lock('pou-battery-control'):
-            config=config_valid(load(CONFIG,DEFAULT))
+            config=load_config()
             config['action']='configure'
             if args[0]=='battery-limit':
                 config.update(limit=int(args[1]),mode='care',action='limit')
@@ -95,8 +95,10 @@ def main():
                 if not int(read(BATTERY_FW/'offline_capabilities') or 0) & bit:
                     raise ValueError('当前充电控制不可用')
                 config[kind+'_hold'] = enabled=='on'
-            elif args[1] in ('full','cancel-full','maintain','cancel-maintenance'):
+            elif args[1] in ('full','maintain'):
                 config.update(mode='care',action=args[1])
+            elif args[1] in ('cancel-full','cancel-maintenance'):
+                config['action']=args[1]
             else:raise ValueError('Invalid battery action')
             config=config_valid(config)
             request_id=uuid.uuid4().hex; config['request_id']=request_id
@@ -212,6 +214,8 @@ def main():
                     data = json.loads(Path('/run/panasonic-on-ubuntu/power.json').read_text())
                     if data.get('request_id') != request_id:
                         continue
+                    if data.get('restore_pending'):
+                        raise RuntimeError(data.get('error') or '尚未恢复系统电源策略')
                     if data['mode'] == args[1] and time.time() - data['timestamp'] < 5:
                         print(json.dumps({**data, 'stale': not data.get('sample')}))
                         return

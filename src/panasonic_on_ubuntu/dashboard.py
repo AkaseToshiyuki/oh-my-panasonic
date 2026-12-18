@@ -1,4 +1,5 @@
 """Card based GTK4 control center, using the same telemetry as the panel."""
+from datetime import datetime
 import json
 import math
 import os
@@ -9,10 +10,38 @@ import gi
 from .readings import text as fmt
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
-from gi.repository import Gtk, Adw, Gio, GLib, Gdk, Pango, PangoCairo
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Gtk, Adw, Gio, GLib, GObject, Gdk, Pango, PangoCairo
 
 MODES = {'system':'系统管理','eco':'极致省电','balanced':'日常均衡','performance':'性能','adaptive':'温控性能','boost':'增强性能'}
-BATTERY_STATES = {'Charging':'正在充电','Discharging':'电池供电','Full':'电池已满','Not charging':'已接电 · 未充电'}
+PAGES = (
+    ('overview', '总览', 'view-grid-symbolic'),
+    ('battery', '电源与电池', 'battery-good-symbolic'),
+    ('cpu', '电源策略', 'power-profile-performance-symbolic'),
+    ('fan', '风扇与散热', 'weather-windy-symbolic'),
+    ('network', '网络与 Wi-Fi', 'network-wireless-symbolic'),
+    ('bluetooth', '蓝牙设备', 'bluetooth-active-symbolic'),
+    ('audio', '声音与设备', 'audio-volume-high-symbolic'),
+    ('display', '显示与亮度', 'display-brightness-symbolic'),
+    ('touchpad', '圆形触控板', 'input-touchpad-symbolic'),
+    ('storage', '存储与节能', 'drive-harddisk-symbolic'),
+    ('indicator', '状态栏', 'view-more-symbolic'),
+    ('face', '人脸解锁', 'face-smile-symbolic'),
+)
+
+
+def chart_points(rows, column=1):
+    """Older power records may have watts but no frequency or platform reading."""
+    points = []
+    latest = GLib.get_real_time() / 1e6 + 2
+    for row in rows or ():
+        if not isinstance(row, (list, tuple)) or len(row) <= column:
+            continue
+        stamp, value = row[0], row[column]
+        if (type(stamp) in (int, float) and 0 <= stamp <= latest
+                and type(value) in (int, float) and math.isfinite(value)):
+            points.append([stamp, value])
+    return points
 
 
 def box(vertical=True, spacing=12):
@@ -20,12 +49,19 @@ def box(vertical=True, spacing=12):
 
 
 def label(text='', style=None):
-    return Gtk.Label(label=text, xalign=0, wrap=True, css_classes=[style] if style else [])
+    return Gtk.Label(label=text, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                     css_classes=[style] if style else [])
+
+
+def tile_grid(columns, spacing):
+    return Gtk.FlowBox(hexpand=True, homogeneous=True, min_children_per_line=1,
+                       max_children_per_line=columns, column_spacing=spacing, row_spacing=spacing,
+                       selection_mode=Gtk.SelectionMode.NONE, css_classes=['pou-grid'])
 
 
 class Chart(Gtk.DrawingArea):
     def __init__(self, maximum, unit):
-        super().__init__(content_height=135, hexpand=True)
+        super().__init__(content_height=135, hexpand=True, css_classes=['pou-chart'])
         self.points, self.maximum, self.unit = [], maximum, unit
         self.set_draw_func(self.draw)
 
@@ -36,32 +72,42 @@ class Chart(Gtk.DrawingArea):
             step = 10 ** math.floor(math.log10(peak))
             maximum = next(n * step for n in (1,2,4,5,8,10) if n * step >= peak)
         ticks = [f'{maximum*f:.3g}' if maximum < 1 else f'{maximum*f:g}' for f in (1,.5,0)]
-        cr.set_font_size(12)
-        left = max(cr.text_extents(t).width for t in ticks) + 14
-        top, bottom = 10, height-24
-        color = self.get_color()
-        cr.set_source_rgba(color.red,color.green,color.blue,.65)
-        cr.move_to(left,top);cr.line_to(left,bottom);cr.stroke()
-        cr.set_font_size(11)
-        for text, fraction in zip(ticks,(0,.5,1)):
-            y=top+(bottom-top)*fraction
-            cr.set_source_rgba(.5,.5,.5,.2);cr.move_to(left,y);cr.line_to(width,y);cr.stroke()
-            cr.set_source_rgba(color.red,color.green,color.blue,.9);cr.move_to(left-8-cr.text_extents(text).width,y+4);cr.show_text(text)
-        if len(self.points)<2:
-            layout=PangoCairo.create_layout(cr)
-            layout.set_text('等待更多实测样本…',-1)
-            cr.move_to(left+10,height/2-10);PangoCairo.show_layout(cr,layout);return
+        layouts = [self.create_pango_layout(tick) for tick in ticks]
+        left = max(layout.get_pixel_size()[0] for layout in layouts) + 8
+        line_height = layouts[0].get_pixel_size()[1]
+        top, bottom = line_height / 2, height - line_height - 7
+        if width <= left or bottom <= top or len(self.points) < 2:
+            return
+        style = self.get_style_context()
+        color = style.get_color()
+        for layout, fraction in zip(layouts, (0, .5, 1)):
+            y = top + (bottom - top) * fraction
+            cr.set_source_rgba(color.red, color.green, color.blue, .22)
+            cr.set_line_width(1)
+            cr.move_to(left, y)
+            cr.line_to(width, y)
+            cr.stroke()
+            cr.set_source_rgba(color.red, color.green, color.blue, .86)
+            cr.move_to(left - 8 - layout.get_pixel_size()[0], y - line_height / 2)
+            PangoCairo.show_layout(cr, layout)
         start,end=self.points[0][0],self.points[-1][0]
-        cr.set_source_rgb(.12,.62,.52);cr.set_line_width(2.5)
+        found, accent = style.lookup_color('accent_color')
+        Gdk.cairo_set_source_rgba(cr, accent if found else color)
+        cr.set_line_width(2.5)
         for i,(stamp,value) in enumerate(self.points):
             x=left+(width-left)*(stamp-start)/max(1,end-start)
             y=bottom-(bottom-top)*min(maximum,max(0,value))/maximum
             (cr.line_to if i else cr.move_to)(x,y)
         cr.stroke()
-        from datetime import datetime
-        cr.set_source_rgba(.55,.58,.62,1)
-        cr.move_to(left,height-5);cr.show_text(datetime.fromtimestamp(start).strftime('%H:%M'))
-        cr.move_to(width-80,height-5);cr.show_text(datetime.fromtimestamp(end).strftime('%H:%M'))
+        first, last = [self.create_pango_layout(datetime.fromtimestamp(stamp).strftime('%H:%M'))
+                       for stamp in (start, end)]
+        cr.set_source_rgba(color.red, color.green, color.blue, .86)
+        cr.move_to(left, height - line_height)
+        PangoCairo.show_layout(cr, first)
+        right = width - last.get_pixel_size()[0]
+        if right >= left + first.get_pixel_size()[0] + 6:
+            cr.move_to(right, height - line_height)
+            PangoCairo.show_layout(cr, last)
 
 
 class App(Adw.Application):
@@ -81,6 +127,7 @@ class App(Adw.Application):
         arguments=command.get_arguments()[1:]
         if arguments and arguments[0] in self.page_ids:
             self.nav.select_row(self.nav.get_row_at_index(self.page_ids.index(arguments[0])))
+            self.close_navigation()
         return 0
 
     def activate(self,*_):
@@ -89,45 +136,69 @@ class App(Adw.Application):
         self.window=Adw.ApplicationWindow(application=self,title='Oh My Panasonic',default_width=1020,default_height=720)
         css=Gtk.CssProvider()
         css.load_from_data(b'''
-            .pou-sidebar { padding: 16px 10px; background: alpha(currentColor,0.035); border-right: 1px solid alpha(currentColor,0.08); }
-            .pou-sidebar row { border-radius: 10px; margin: 3px 0; padding: 7px 12px; min-height: 24px; }
-            .pou-sidebar row:selected { background: alpha(@accent_color,0.18); color: @accent_color; }
-            .pou-card { padding: 20px; border-radius: 16px; }
-            .pou-reading { font-size: 29px; font-weight: 700; }
-            .pou-page-title { font-size: 27px; font-weight: 700; }
-            .pou-note { opacity: 0.72; font-size: 13px; }
-            .pou-section { font-size: 16px; font-weight: 700; }
-            .pou-metric { padding: 18px; border-radius: 14px; background: alpha(@accent_color,0.07); }
-            .pou-action { min-height: 32px; min-width: 76px; padding: 5px 12px; border-radius: 9px; }
+            .pou-sidebar { padding: 8px 6px; }
+            .pou-sidebar row { min-height: 36px; }
+            .pou-sidebar row:selected image, .pou-metric .pou-note { color: @accent_color; }
+            .pou-page-title { font-size: 1.8em; font-weight: 700; }
+            .pou-card { padding: 16px; }
+            .pou-section { font-size: 1.14em; font-weight: 700; }
+            .pou-note, .pou-chart { font-size: .92em; }
+            .pou-note { opacity: .85; }
+            .pou-reading { font-size: 1.65em; font-weight: 700; font-feature-settings: "tnum"; }
+            .pou-metric { padding: 14px; min-width: 8em; }
+            .pou-grid > flowboxchild { padding: 0; background: none; }
+            .pou-action { min-height: 30px; min-width: 5em; padding: 4px 10px; }
+            .pou-action.pou-current { color: @accent_color; background-color: alpha(@accent_bg_color, .16); }
         ''')
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(),css,Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         outer=box();outer.set_spacing(0)
         header=Adw.HeaderBar()
         header.set_title_widget(Adw.WindowTitle(title='Oh My Panasonic',subtitle='Let’s Note 控制中心'))
         outer.append(header)
-        body=box(False,0);body.set_vexpand(True);outer.append(body)
-        sidebar=box();sidebar.add_css_class('pou-sidebar');sidebar.set_size_request(190,-1)
-        sidebar.append(label('设备控制','pou-note'))
+        sidebar=box();sidebar.add_css_class('pou-sidebar')
         self.nav=Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE,css_classes=['navigation-sidebar'])
         sidebar.append(self.nav)
         nav_scroll=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-        nav_scroll.set_child(sidebar);body.append(nav_scroll)
-        self.stack=Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,hexpand=True,vexpand=True)
-        body.append(self.stack)
+        nav_scroll.set_child(sidebar)
+        self.stack=Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,hexpand=True,vexpand=True,
+                             hhomogeneous=False,vhomogeneous=False)
+        compact = None
+        self.split_view = None
+        if hasattr(Adw, 'OverlaySplitView'):
+            self.split_view = Adw.OverlaySplitView(sidebar=nav_scroll, content=self.stack, vexpand=True,
+                                                   min_sidebar_width=175, max_sidebar_width=215)
+            outer.append(self.split_view)
+            toggle = Gtk.ToggleButton(icon_name='sidebar-show-symbolic', tooltip_text='页面导航', visible=False)
+            header.pack_start(toggle)
+            self.split_view.bind_property('show-sidebar', toggle, 'active',
+                                          GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+            compact = Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 700sp'))
+            compact.add_setter(self.split_view, 'collapsed', True)
+            compact.add_setter(toggle, 'visible', True)
+            self.window.set_size_request(320, 280)
+            self.window.add_breakpoint(compact)
+            self.nav.connect('row-activated', self.close_navigation)
+            self.split_view.connect('notify::collapsed', self.layout_changed)
+        else:
+            body=box(False,0);body.set_vexpand(True);outer.append(body)
+            nav_scroll.set_size_request(180,-1)
+            body.append(nav_scroll);body.append(self.stack)
         self.message=label('正在连接系统服务…','pou-note')
         self.message.connect('notify::label',lambda item,_:item.set_visible(bool(item.get_label())))
         self.message.set_margin_start(24);self.message.set_margin_end(24);self.message.set_margin_top(10);self.message.set_margin_bottom(10)
         outer.append(self.message)
-        pages=[('overview','总览','view-grid-symbolic'),('battery','电源与电池','battery-good-symbolic'),('cpu','电源策略','speedometer-symbolic'),('fan','风扇与散热','weather-windy-symbolic'),('network','网络与 Wi-Fi','network-wireless-symbolic'),('bluetooth','蓝牙设备','bluetooth-active-symbolic'),('audio','声音与设备','audio-volume-high-symbolic'),('display','显示与亮度','display-brightness-symbolic'),('touchpad','圆形触控板','input-touchpad-symbolic'),('storage','存储与节能','drive-harddisk-symbolic'),('face','人脸解锁','face-smile-symbolic')]
-        pages.insert(-1,('indicator','状态栏','view-more-symbolic'))
         self.page_ids=[]
-        for key,title,icon in pages:
+        for key,title,icon in PAGES:
             row=Gtk.ListBoxRow();line=box(False,10);line.append(Gtk.Image(icon_name=icon));line.append(label(title));row.set_child(line);self.nav.append(row);self.page_ids.append(key)
-            scroll=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
-            page=box(True,18)
-            for side in ('start','end','top','bottom'):getattr(page,'set_margin_'+side)(26)
+            scroll=Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+            page=box(True,16)
+            for side in ('start','end','top','bottom'):getattr(page,'set_margin_'+side)(22)
+            if compact:
+                for side in ('start', 'end'):
+                    compact.add_setter(page, 'margin-' + side, 12)
             page.append(label(title,'pou-page-title'))
-            scroll.set_child(page);self.stack.add_named(scroll,key)
+            scroll.set_child(Adw.Clamp(child=page, maximum_size=920, tightening_threshold=700))
+            self.stack.add_named(scroll,key)
             start, first_card = len(self.updaters), len(self.cards)
             self.build_page(key,page)
             self.page_updates[key] = self.updaters[start:]
@@ -137,11 +208,26 @@ class App(Adw.Application):
         self.window.set_content(outer);self.window.present();self.update()
         GLib.timeout_add_seconds(5,self.update)
 
+    def layout_changed(self, *_):
+        # During a breakpoint change Adwaita restores focus through the next
+        # sidebar row. Keep keyboard navigation in the page for that frame.
+        self.nav.set_can_focus(False)
+
+        def restore_navigation(*_):
+            GLib.idle_add(self.nav.set_can_focus, True)
+            return GLib.SOURCE_REMOVE
+
+        self.window.add_tick_callback(restore_navigation)
+
     def select_page(self, _, row):
         if row is None:return
         self.stack.set_visible_child_name(self.page_ids[row.get_index()])
         self.render_values()
         if self.window.get_visible():self.refresh_once()
+
+    def close_navigation(self, *_):
+        if self.split_view and self.split_view.get_collapsed():
+            self.split_view.set_show_sidebar(False)
 
     def get(self,*keys):
         value=self.data
@@ -185,7 +271,9 @@ class App(Adw.Application):
 
     def stat(self,parent,title,getter):
         row=box(False);name=label(title,'pou-note');name.set_hexpand(True);row.append(name)
-        value=label();value.set_selectable(True);row.append(value);parent.append(row)
+        value=label();value.set_selectable(True);value.set_xalign(1)
+        value.set_justify(Gtk.Justification.RIGHT)
+        row.append(value);parent.append(row)
         def update():
             text = fmt(getter())
             row.set_visible(bool(text))
@@ -193,14 +281,30 @@ class App(Adw.Application):
         self.updaters.append(update)
 
     def metrics(self,parent,items):
-        row=box(False);parent.append(row)
-        for title,getter in items:
-            cell=box();cell.add_css_class('pou-metric');cell.set_hexpand(True)
-            cell.append(label(title,'pou-note'));reading=label('', 'pou-reading');cell.append(reading);row.append(cell)
-            def update(c=cell,r=reading,g=getter):
-                value=fmt(g());r.set_label(value);c.set_visible(bool(value))
+        row = tile_grid(len(items), 10)
+        # A read-only FlowBox can otherwise consume Tab without focusing a child.
+        row.set_can_focus(False)
+        parent.append(row)
+        for title, getter in items:
+            cell = box(spacing=4)
+            cell.add_css_class('card')
+            cell.add_css_class('pou-metric')
+            cell.append(label(title, 'pou-note'))
+            reading = label('', 'pou-reading')
+            cell.append(reading)
+            tile = Gtk.FlowBoxChild(child=cell, focusable=False)
+            row.append(tile)
+            def update(c=tile, r=reading, g=getter):
+                value = fmt(g())
+                r.set_label(value)
+                c.set_visible(bool(value))
             self.updaters.append(update)
-        self.updaters.append(lambda:row.set_visible(any(c.get_visible() for c in self.children(row))))
+        def resize():
+            count = sum(c.get_visible() for c in self.children(row))
+            row.set_visible(count > 0)
+            if count:
+                row.set_max_children_per_line(count)
+        self.updaters.append(resize)
 
     @staticmethod
     def children(widget):
@@ -209,29 +313,54 @@ class App(Adw.Application):
             yield child
             child=child.get_next_sibling()
 
-    def actions(self,parent,items):
-        if hasattr(Adw,'WrapBox'):
-            flow=Adw.WrapBox(hexpand=True,child_spacing=8,line_spacing=8,
-                             justify=Adw.JustifyMode.FILL,justify_last_line=True)
-        else:
-            flow=Gtk.FlowBox(hexpand=True,homogeneous=True,selection_mode=Gtk.SelectionMode.NONE,
-                             max_children_per_line=min(3,len(items)),min_children_per_line=1,
-                             column_spacing=8,row_spacing=8)
+    def actions(self,parent,items,*,available=None):
+        flow = tile_grid(2 if len(items) == 4 else min(3, len(items)), 8)
         parent.append(flow)
-        sizes=Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        if available is not None:
+            self.updaters.append(lambda: flow.set_visible(bool(available())))
         for title,callback in items:
             button=Gtk.Button(label=title() if callable(title) else title,hexpand=True,css_classes=['pou-action'])
             if callable(title):
                 self.updaters.append(lambda b=button,getter=title:b.set_label(getter()))
             button.connect('clicked',lambda _,cb=callback:cb())
-            sizes.add_widget(button)
-            flow.append(button)
+            flow.append(Gtk.FlowBoxChild(child=button, focusable=False))
+        return flow
 
-    def chart(self,parent,title,getter,maximum,unit):
+    def preset_controls(self, card):
+        # The service publishes only the modes supported by the active backend.
+        for keys in (('eco', 'balanced', 'performance'), ('adaptive', 'boost', 'system')):
+            flow = self.actions(card, [(MODES[key], lambda m=key: self.control('cpu', m)) for key in keys])
+
+            def update(row=flow, modes=keys):
+                presets = self.get('power', 'presets') or {}
+                count = 0
+                for key, cell in zip(modes, self.children(row)):
+                    preset = presets.get(key) or {}
+                    supported = bool(preset) or key == 'system'
+                    cell.set_visible(supported)
+                    if not supported:
+                        continue
+                    count += 1
+                    button = cell.get_child()
+                    name = preset.get('label') or MODES[key]
+                    watts = preset.get('pl1')
+                    title = f'{name} {watts} W' if watts else name
+                    if button.get_label() != title:
+                        button.set_label(title)
+                    if self.get('power', 'mode') == key:
+                        button.add_css_class('pou-current')
+                    else:
+                        button.remove_css_class('pou-current')
+                row.set_visible(count > 0)
+                row.set_max_children_per_line(max(1, count))
+
+            self.updaters.append(update)
+
+    def chart(self,parent,title,getter,maximum,unit,*,column=1):
         card=self.card(parent,title);area=Chart(maximum,unit);card.append(area)
         reading=label('', 'pou-note');card.append(reading)
         def update():
-            points=[p for p in getter() if len(p)==2 and all(isinstance(n,(int,float)) and math.isfinite(n) for n in p)]
+            points = chart_points(getter(), column)
             changed = points != area.points
             area.points = points
             card.set_visible(bool(area.points))
@@ -310,6 +439,9 @@ class App(Adw.Application):
 
     def brightness_control(self, parent):
         from .desktop import PANEL, PANEL_PATH
+        bus = self.get_dbus_connection()
+        if bus is None:
+            return
         scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         scale.set_draw_value(False)
         scale.set_hexpand(True)
@@ -317,7 +449,6 @@ class App(Adw.Application):
         reading = label('正在读取亮度', 'pou-reading')
         parent.append(reading)
         parent.append(scale)
-        bus = self.get_dbus_connection()
         pending = None
         writing = syncing = reading_now = False
         generation = 0
@@ -420,20 +551,23 @@ class App(Adw.Application):
                            ('隐藏图标',lambda:self.execute(['/usr/bin/pou','hide-tray']))])
         card=self.card(page,'常驻信息')
         count=label('', 'pou-note');card.append(count)
-        grid=Gtk.FlowBox(hexpand=True,homogeneous=True,selection_mode=Gtk.SelectionMode.NONE,
-                         max_children_per_line=2,min_children_per_line=1,column_spacing=18,row_spacing=12)
+        grid=tile_grid(2, 12)
         card.append(grid)
         selected=statusbar.load();buttons={};changing=False
         icon=Gtk.CheckButton(label='触控板动态图标',active=statusbar.icon_enabled())
         def toggle_icon(button):
-            try:statusbar.save(selected,touchpad_icon=button.get_active())
-            except (OSError,ValueError) as exc:self.message.set_label(str(exc))
-        icon.connect('toggled',toggle_icon)
+            try:
+                statusbar.save(selected, touchpad_icon=button.get_active())
+            except (OSError, ValueError) as exc:
+                with button.handler_block(icon_handler):
+                    button.set_active(not button.get_active())
+                self.message.set_label(str(exc))
+        icon_handler = icon.connect('toggled', toggle_icon)
         icon_card.append(icon)
         def update_choices():
             count.set_label(f'已选 {len(selected)} / {statusbar.MAX_ITEMS}')
-            for key,button in buttons.items():
-                button.set_sensitive(key in selected or len(selected)<statusbar.MAX_ITEMS)
+            for key,tile in buttons.items():
+                tile.set_sensitive(key in selected or len(selected)<statusbar.MAX_ITEMS)
         def changed(button,key):
             nonlocal selected,changing
             if changing:return
@@ -445,14 +579,26 @@ class App(Adw.Application):
             selected=proposed;update_choices()
         for key,title in statusbar.OPTIONS:
             button=Gtk.CheckButton(label=title,active=key in selected,hexpand=True)
-            button.connect('toggled',changed,key);buttons[key]=button;grid.append(button)
+            button.connect('toggled',changed,key)
+            buttons[key]=Gtk.FlowBoxChild(child=button, focusable=False)
+            grid.append(buttons[key])
         update_choices()
 
     def build_page(self,key,page):
         if key=='overview':
             self.metrics(page,[('电池',lambda:fmt(self.battery('fields','capacity'),'%')),('CPU 功率',lambda:fmt(self.live('watts'),' W')),('CPU 温度',lambda:fmt(self.live('temperature'),' °C'))])
+            card=self.card(page,'系统电源')
+            self.actions(card,[
+                ('睡眠',lambda:self.execute(['/usr/bin/systemctl','suspend'])),
+                ('休眠',lambda:self.execute(['/usr/bin/systemctl','hibernate'])),
+            ])
             card=self.card(page,'当前设备状态')
-            self.stat(card,'网络',lambda:self.get('network','ssid') or '未连接')
+            def wifi_state():
+                if self.get('network', 'ssid'):
+                    return self.get('network', 'ssid')
+                if self.get('network', 'available'):
+                    return {True: '未连接', False: '已关闭'}.get(self.get('network', 'enabled'))
+            self.stat(card, 'Wi-Fi', wifi_state)
             self.stat(card,'CPU 忙碌频率',lambda:fmt(self.live('busy_mhz'),' MHz'))
             self.stat(card,'内存使用',lambda:fmt(self.get('system','memory_percent'),'%'))
             self.stat(card,'电源策略',self.mode)
@@ -460,7 +606,7 @@ class App(Adw.Application):
             card=self.card(page,'状态栏')
             self.actions(card,[('显示图标',lambda:self.execute(['/usr/bin/pou','tray'])),('隐藏图标',lambda:self.execute(['/usr/bin/pou','hide-tray']))])
             self.actions(card,[('自定义显示内容',lambda:self.nav.select_row(self.nav.get_row_at_index(self.page_ids.index('indicator'))))])
-            self.chart(page,'CPU 功率 · 最近 5 分钟 / W',lambda:[[p[0],p[1]] for p in self.get('power','history') or []],None,'W')
+            self.chart(page,'CPU 功率 · 最近 5 分钟 / W',lambda:self.get('power','history'),None,'W')
         elif key=='indicator':
             self.statusbar_controls(page)
         elif key=='battery':
@@ -477,13 +623,25 @@ class App(Adw.Application):
             card=self.card(page,'充电保养')
             self.updaters.append(lambda c=card:c.set_visible(bool(self.get('care','supported'))))
             self.stat(card,'服务状态',lambda:self.get('care','label') or '等待服务')
-            self.stat(card,'上次离线限充',lambda:{'suspend-held':'挂起前已暂停充电','poweroff-held':'关机前已暂停充电','skipped-no-supply':'未检测到外接电源或电池','failed':'执行失败'}.get(self.get('care','last_transition')))
+            offline_states = {
+                'suspend-held': '睡眠前已暂停充电',
+                'suspend-limit-held': '睡眠期间已请求停充',
+                'hibernate-held': '休眠前已暂停充电',
+                'poweroff-held': '关机前已暂停充电',
+                'skipped-no-supply': '未检测到外接电源或电池',
+                'skipped-battery-data': '无法核对电池容量',
+                'failed': '执行失败',
+            }
+            self.stat(card, '上次电量变化', lambda: self.get('care', 'last_offline'))
+            self.stat(card, '上次离线限充', lambda: self.get('care', 'offline_notice')
+                      or offline_states.get(self.get('care', 'last_transition')))
             self.slider(card,'充电上限',lambda:self.get('care','config','limit') if self.get('care','supported') else None,['/usr/bin/pkexec','/usr/libexec/pou-adjust','battery-limit'],50,100)
             self.actions(card,[('立刻充满',lambda:self.control('battery','full')),
                                (lambda:'使用软件电源管理' if self.get('care','config','mode')=='system' else '恢复系统电池管理',
                                 lambda:self.control('battery','care' if self.get('care','config','mode')=='system' else 'system'))])
             self.text(card,lambda:self.get('care','error') or '')
             self.chart(page,'电量历史 · 最近 24 小时 / %',lambda:self.get('battery_history') or [],100,'%')
+            self.chart(page,'电池放电功率 · 最近 1 小时 / W',lambda:self.get('discharge_power_history') or [],None,'W')
             self.chart(page,'电池充电功率 · 最近 1 小时 / W',lambda:self.get('charge_power_history') or [],None,'W')
             card=self.card(page,'容量与状态')
             self.stat(card,'累计充电指数',lambda:self.battery('metrics','charge_index') if self.battery('metrics','cycle_count') is None else None)
@@ -497,24 +655,24 @@ class App(Adw.Application):
             self.stat(card,'当前预设',self.mode)
             self.stat(card,'待恢复预设',lambda:(self.get('power','presets',self.get('power','requested_mode'),'label') or MODES.get(self.get('power','requested_mode'))) if self.get('power','retry_pending') else None)
             self.stat(card,'本档可用长期上限',lambda:fmt(self.get('power','maximum_w'),' W') if self.get('power','mode') in ('adaptive','boost') else None)
+            self.stat(card,'功耗调节',lambda:self.get('power','limit_reason'))
             self.stat(card,'当前长期限值',lambda:fmt(self.get('power','pl1_w'),' W'))
             self.stat(card,'当前短时限值',lambda:fmt(self.get('power','pl2_w'),' W'))
             self.stat(card,'处理器长期上限',lambda:fmt(self.get('power','processor_limits','pl1_w'),' W'))
             self.stat(card,'处理器短时上限',lambda:fmt(self.get('power','processor_limits','pl2_w'),' W'))
             self.stat(card,'温控目标',lambda:fmt(self.get('power','temperature_target'),' °C'))
-            from .power import model_presets
-            presets=model_presets()
-            names={'eco':'省电','balanced':'均衡','performance':'性能','adaptive':'温控性能','boost':'增强性能'}
-            self.actions(card,[(f"{preset.get('label',names[mode])} {preset['pl1']} W",lambda m=mode:self.control('cpu',m)) for mode,preset in presets.items()]+[('系统管理',lambda:self.control('cpu','system'))])
+            self.preset_controls(card)
             system_card=self.card(page,'系统电源模式')
             self.updaters.append(lambda c=system_card:c.set_visible(self.get('power','mode') in (None,'system')))
             self.stat(system_card,'当前',lambda:{'power-saver':'省电','balanced':'均衡','performance':'性能'}.get(self.get('system','profile')))
             self.actions(system_card,[(title,lambda m=mode:self.control('profile',m)) for mode,title in [('power-saver','省电'),('balanced','均衡'),('performance','性能')]])
             self.text(card,lambda:self.get('power','error') or '')
             self.peripheral_controls(page)
-            self.chart(page,'平台功耗 · 最近 5 分钟 / W',lambda:[[p[0],p[4]] for p in self.get('power','history') or [] if len(p)>4 and p[4] is not None],None,'W')
-            self.chart(page,'封装功率 · 最近 5 分钟 / W',lambda:[[p[0],p[1]] for p in self.get('power','history') or []],None,'W')
-            self.chart(page,'忙碌频率 · 最近 5 分钟 / MHz',lambda:[[p[0],p[2]] for p in self.get('power','history') or []],None,'MHz')
+            def history():
+                return self.get('power', 'history')
+            self.chart(page,'平台功耗 · 最近 5 分钟 / W',history,None,'W',column=4)
+            self.chart(page,'封装功率 · 最近 5 分钟 / W',history,None,'W')
+            self.chart(page,'忙碌频率 · 最近 5 分钟 / MHz',history,None,'MHz',column=2)
             card=self.card(page,'CPU 统计')
             self.stat(card,'含空闲时间的平均频率',lambda:fmt(self.live('average_mhz'),' MHz'))
             self.stat(card,'CPU 活跃时间比例',lambda:fmt(self.live('busy_percent'),'%'))
@@ -525,17 +683,22 @@ class App(Adw.Application):
             self.metrics(page,[('Wi-Fi 信号',lambda:fmt(self.get('network','signal'),'%')),('链路速率',lambda:fmt(self.get('network','rate_mbps'),' Mbps'))])
             card=self.card(page,'无线连接')
             for title,k in [('当前网络','ssid'),('网关','gateway'),('频率 MHz','frequency')]:self.stat(card,title,lambda k=k:fmt(self.get('network',k)))
-            self.stat(card,'IPv4',lambda:', '.join(self.get('network','addresses') or []) or '未分配')
+            self.stat(card,'IPv4',lambda:', '.join(self.get('network','addresses') or []))
             self.stat(card,'无线省电',lambda:'、'.join(f"{d['name']}：{'开启' if d['value']=='on' else '关闭'}" for d in self.get('peripherals','devices') or [] if d['kind']=='wifi') or '接口未提供')
-            self.actions(card,[('开启 Wi-Fi',lambda:self.control('wifi','on')),('关闭 Wi-Fi',lambda:self.control('wifi','off')),('更多网络设置',lambda:self.settings('wifi')),('有线 / VPN',lambda:self.settings('network'))])
+            self.actions(card,[('开启 Wi-Fi',lambda:self.control('wifi','on')),('关闭 Wi-Fi',lambda:self.control('wifi','off'))],
+                         available=lambda:self.get('network','available'))
+            self.actions(card,[('更多网络设置',lambda:self.settings('wifi')),('有线 / VPN',lambda:self.settings('network'))])
             from .wifi_page import Networks
             self.wifi_networks=Networks(self,self.card(page,'附近网络'))
-            self.chart(page,'下载速率 · 最近 5 分钟 / KB/s',lambda:self.rx_points,None,'KB/s')
-            self.chart(page,'上传速率 · 最近 5 分钟 / KB/s',lambda:self.tx_points,None,'KB/s')
+            self.chart(page,'下载速率 · 最近 5 分钟 / KiB/s',lambda:self.rx_points,None,'KiB/s')
+            self.chart(page,'上传速率 · 最近 5 分钟 / KiB/s',lambda:self.tx_points,None,'KiB/s')
         elif key=='bluetooth':
             card=self.card(page,'蓝牙连接')
-            self.stat(card,'无线状态',lambda:'已开启' if self.get('bluetooth','enabled') else '已关闭')
-            self.actions(card,[('开启蓝牙',lambda:self.control('bluetooth','on')),('关闭蓝牙',lambda:self.control('bluetooth','off')),('系统蓝牙设置',lambda:self.settings('bluetooth'))])
+            self.stat(card,'无线状态',lambda:{True:'已开启', False:'已关闭'}.get(
+                self.get('bluetooth','enabled')) if self.get('bluetooth','available') else None)
+            self.actions(card,[('开启蓝牙',lambda:self.control('bluetooth','on')),('关闭蓝牙',lambda:self.control('bluetooth','off'))],
+                         available=lambda:self.get('bluetooth','available'))
+            self.actions(card,[('系统蓝牙设置',lambda:self.settings('bluetooth'))])
             from .bluetooth_page import Devices
             self.bluetooth_devices=Devices(self,self.card(page,'附近与已配对设备'))
         elif key=='audio':
@@ -552,10 +715,17 @@ class App(Adw.Application):
             card=self.card(page,'音频设备');self.actions(card,[('选择输入 / 输出设备',lambda:self.settings('sound'))])
         elif key=='display':
             card=self.card(page,'内置显示屏');self.brightness_control(card)
-            row=box(False); title=label('自动亮度'); title.set_hexpand(True); row.append(title)
-            automatic=Gtk.Switch(valign=Gtk.Align.CENTER); row.append(automatic); card.append(row)
-            self.display_settings=Gio.Settings.new('org.gnome.settings-daemon.plugins.power')
-            self.display_settings.bind('ambient-enabled',automatic,'active',Gio.SettingsBindFlags.DEFAULT)
+            from .desktop import optional_settings
+            self.display_settings = optional_settings('org.gnome.settings-daemon.plugins.power', 'ambient-enabled')
+            if self.display_settings is not None:
+                row = box(False)
+                title = label('自动亮度')
+                title.set_hexpand(True)
+                row.append(title)
+                automatic = Gtk.Switch(valign=Gtk.Align.CENTER)
+                row.append(automatic)
+                card.append(row)
+                self.display_settings.bind('ambient-enabled', automatic, 'active', Gio.SettingsBindFlags.DEFAULT)
             from .display_page import build as display_controls
             display_controls(self,page)
             from .resolution_page import Displays
@@ -564,7 +734,13 @@ class App(Adw.Application):
         elif key=='face':
             from .face_page import Enrollment
             card=self.card(page,'锁屏解锁')
-            self.stat(card,'状态',lambda:'已启用' if self.get('face','enabled') else '未启用' if self.get('face','available') else '识别组件未安装')
+            def face_status():
+                if self.get('errors', 'face'):
+                    return '无法读取人脸解锁状态'
+                if self.get('face', 'available') is False:
+                    return '识别组件未安装'
+                return {True:'已启用', False:'未启用'}.get(self.get('face','enabled'))
+            self.stat(card,'状态',face_status)
             def manage(action):
                 self.execute(['/usr/bin/pkexec','/usr/libexec/pou-face-manage',action])
                 if action in ('enroll','enable'):
@@ -582,6 +758,7 @@ class App(Adw.Application):
             card.append(toggle)
             def update_face():
                 active=self.get('face','enabled')
+                self.enrollment.start_button.set_visible(bool(self.get('face','available')))
                 self.enrollment.start_button.set_label('补录姿态与光照' if active else '查看取景' if self.get('face','enrolled') else '录入并启用')
                 toggle.set_label('停用' if active else '重新启用')
                 toggle.set_visible(bool(active or self.get('face','enrolled')))
@@ -591,8 +768,9 @@ class App(Adw.Application):
             card.append(original)
             self.updaters.append(lambda:original.set_visible(bool(self.get('face','supplemented'))))
             self.updaters.append(update_face)
-            self.actions(card,[('删除录入',confirm_forget)])
+            self.actions(card,[('删除录入',confirm_forget)], available=lambda:self.get('face','enrolled'))
             card=self.card(page,'刷脸授权')
+            self.updaters.append(lambda c=card: c.set_visible(bool(self.get('face','enabled') or self.get('face','privileges'))))
             def opted(name):
                 return name in (self.get('face','privileges') or [])
             for service,title in [('polkit-1','桌面权限弹窗'),('sudo','本地终端 sudo')]:
@@ -605,7 +783,7 @@ class App(Adw.Application):
                 self.updaters.append(refresh_privilege)
         elif key=='touchpad':
             card=self.card(page,'圆形滚动')
-            self.stat(card,'WheelPad 服务',lambda:'正在运行' if self.get('system','pad_active') else '原生触控板')
+            self.stat(card,'WheelPad 服务',lambda:{True:'正在运行',False:'原生触控板'}.get(self.get('system','pad_active')))
             self.actions(card,[('启用圆形滚动',lambda:self.control('enable')),('恢复原生触控板',lambda:self.control('disable'))])
             card=self.card(page,'手感调整')
             def preferences():
@@ -696,22 +874,36 @@ class App(Adw.Application):
         if self.refresh_pending:
             self.refresh_pending=False;self.refresh_once()
         return False
+
+    def update_network_rates(self, network, stamp):
+        interface = (network or {}).get('interface')
+        if not interface or not isinstance(stamp, (int, float)) or not math.isfinite(stamp):
+            self.net_previous = None
+            self.rx_points.clear()
+            self.tx_points.clear()
+            return
+        previous = self.net_previous
+        elapsed = stamp - previous[0] if previous else 0
+        continuous = previous and interface == previous[1] and 0 < elapsed <= 300
+        counters = {}
+        for key, points in (('rx_bytes', self.rx_points), ('tx_bytes', self.tx_points)):
+            current = network.get(key)
+            if not isinstance(current, int) or current < 0:
+                current = None
+            counters[key] = current
+            last = previous[2][key] if continuous else None
+            if last is None or current is None or current < last:
+                points.clear()
+                continue
+            points[:] = [p for p in points if p[0] >= stamp - 300]
+            points.append([stamp, (current - last) / elapsed / 1024])
+        self.net_previous = (stamp, interface, counters)
+
     def apply(self,value):
         if value.get('scope',self.stack.get_visible_child_name()) not in ('all',self.stack.get_visible_child_name()):
             self.loading=False;self.refresh_pending=False;self.refresh_once();return False
-        network=value.get('network',{})
-        current=(value.get('timestamp',0),network.get('interface'),network.get('rx_bytes'),network.get('tx_bytes'))
-        previous=self.net_previous
-        if previous and current[1]==previous[1] and current[0]>previous[0] and all(v is not None for v in current[2:]+previous[2:]):
-            if current[2]>=previous[2] and current[3]>=previous[3]:
-                elapsed=current[0]-previous[0]
-                self.rx_points.append([current[0],(current[2]-previous[2])/elapsed/1000])
-                self.tx_points.append([current[0],(current[3]-previous[3])/elapsed/1000])
-        elif previous and current[1]!=previous[1]:
-            self.rx_points,self.tx_points=[],[]
-        self.net_previous=current
-        self.rx_points=[p for p in self.rx_points if p[0]>=current[0]-300]
-        self.tx_points=[p for p in self.tx_points if p[0]>=current[0]-300]
+        if 'network' in value:
+            self.update_network_rates(value['network'], value.get('timestamp'))
         old=self.data.get('power',{})
         stamp=value.get('power',{}).get('timestamp')
         if stamp is not None and stamp<old.get('timestamp',0):

@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from . import power_profiles
-from .hardware import supports_sr3
+from .hardware import capabilities
 from .diagnostics import StateLog
 from .state_writer import JsonWriter
 
@@ -32,9 +32,9 @@ PRESETS = {
     'boost': dict(pl1=25, pl2=44, turbo=0, fan=0, profile='performance'),
 }
 SR3_PRESETS = {
-    'eco': dict(pl1=8, pl2=12, turbo=1, fan=1, profile='power-saver'),
-    'balanced': dict(pl1=15, pl2=28, turbo=0, fan=0, profile='balanced'),
-    'performance': dict(pl1=28, pl2=55, turbo=0, fan=0, profile='performance'),
+    'eco': dict(pl1=8, pl2=12, turbo=1, fan=1, profile='power-saver', cutoff_c=85),
+    'balanced': dict(pl1=15, pl2=28, turbo=0, fan=0, profile='balanced', cutoff_c=85),
+    'performance': dict(pl1=28, pl2=55, turbo=0, fan=0, profile='performance', cutoff_c=85),
     'adaptive': dict(pl1=35, pl2=55, turbo=0, fan=0, profile='performance',
                      label='最高性能', processor_guard=True,
                      target_c=83, cutoff_c=85, fan_policy='performance'),
@@ -44,12 +44,9 @@ SR3_PRESETS = {
 def model_presets():
     dmi = Path('/sys/class/dmi/id')
     model, bios = read(dmi/'product_name'), read(dmi/'bios_version')
-    if model == 'CFSV7-3L' and bios == 'V3.11L22':
-        return PRESETS
-    if supports_sr3({'product_name':model, 'bios_version':bios,
-                     'product_sku':read(dmi/'product_sku')}):
-        return SR3_PRESETS
-    return {}
+    info = capabilities({'product_name':model, 'bios_version':bios,
+                         'product_sku':read(dmi/'product_sku')})
+    return {'sv7':PRESETS, 'sr3':SR3_PRESETS}.get(info['model'], {})
 
 
 def read(path, default=None):
@@ -109,23 +106,47 @@ def atomic(path, value, mode=0o644):
 
 def status():
     try:
-        data = json.loads((RUNTIME / 'power.json').read_text())
-        sample=data.get('sample')
-        data['stale'] = time.time()-data['timestamp']>12 or not sample or time.monotonic()-sample.get('received',0)>8
+        data = json.loads((RUNTIME / 'power.json').read_text(), parse_constant=lambda _: None)
+        if not isinstance(data, dict):
+            raise ValueError('Invalid power snapshot')
+        now = time.time()
+        stamp = data.get('timestamp')
+        sample = data.get('sample')
+        received = sample.get('received') if isinstance(sample, dict) else None
+        data['stale'] = (type(stamp) not in (float, int) or not -2 <= now - stamp <= 12
+                         or type(received) not in (float, int)
+                         or not 0 <= time.monotonic() - received <= 8)
+        # A sample count alone cannot bound the time window across suspend.
+        rows = data.get('history')
+        data['history'] = [
+            row for row in rows if isinstance(row, list) and len(row) >= 2
+            and type(row[0]) in (int, float) and now - 300 <= row[0] <= now + 2
+        ] if isinstance(rows, list) else []
         return data
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         return {'mode': 'system', 'stale': True, 'history': [], 'error': '监控服务尚未启动'}
 
 
+THERMAL = Path('/sys/class/thermal')
+
+
+@lru_cache(maxsize=1)
+def package_zones(root, generation):
+    # Thermal zone registration changes the directory metadata. Never cache a temperature.
+    return tuple(zone for zone in root.glob('thermal_zone*')
+                 if read(zone / 'type') == 'x86_pkg_temp')
+
+
 def temperature():
-    values = []
-    for zone in Path('/sys/class/thermal').glob('thermal_zone*'):
-        if read(zone / 'type') == 'x86_pkg_temp':
-            try:
-                values.append(int(read(zone / 'temp')) / 1000)
-            except (TypeError, ValueError):
-                pass
-    return max(values) if values else None
+    try:
+        info = THERMAL.stat()
+        zones = package_zones(THERMAL, (info.st_ino, info.st_mtime_ns))
+        if zones and all(read(zone / 'type') == 'x86_pkg_temp' for zone in zones):
+            return max(int(read(zone / 'temp')) for zone in zones) / 1000
+    except (OSError, TypeError, ValueError):
+        pass
+    package_zones.cache_clear()
+    return None
 
 
 def thermal_target(current, ceiling, temp, target_c=90, cutoff_c=94):
@@ -137,6 +158,14 @@ def thermal_target(current, ceiling, temp, target_c=90, cutoff_c=94):
     if temp <= target_c-4:
         return min(ceiling, current + 1)
     return min(current,ceiling)
+
+
+def fixed_overheated(temp, measured, cutoff):
+    if temp is None or not 0 < temp < cutoff:
+        return True
+    sampled = (measured or {}).get('temperature')
+    return (sampled is not None and 0 <= time.monotonic() - measured['received'] < 8
+            and sampled >= cutoff)
 
 
 def valid_counters(values):
@@ -176,6 +205,44 @@ def notify(message):
             sock.sendall(message.encode())
 
 
+class SupplyGuard:
+    """Reduce high-performance requests only on repeated measured battery assist."""
+    def __init__(self):
+        self.stamp = self.limit = None
+        self.count = 0
+
+    def update(self, record, now, ceiling, current):
+        try:
+            stamp = record['timestamp']
+            sample = record['sample']
+            watts = sample['watts']
+            valid = (type(stamp) in (float, int) and 0 <= now-stamp <= 12
+                     and not record['error'] and record['driver_mode'] in (0, 1)
+                     and record['phase'] not in ('maintenance-drain', 'maintenance-pause')
+                     and sample['present'] is True
+                     and (sample['ac'] is True or sample.get('usb_online') is True)
+                     and type(watts) in (float, int) and 0 <= watts <= 150
+                     and sample['status'] in ('Charging','Discharging','Full','Not charging'))
+        except (KeyError, TypeError, OverflowError):
+            valid = False
+        if not valid:
+            self.__init__()
+            return ceiling
+        if self.stamp is not None and not 0 <= stamp-self.stamp <= 12:
+            self.__init__()
+        if stamp != self.stamp:
+            self.stamp = stamp
+            if sample['status'] == 'Discharging' and watts >= 2:
+                self.count += 1
+                if self.count >= 2:
+                    self.limit = max(10, min(current, self.limit or ceiling)-min(5, math.ceil(watts)))
+            else:
+                self.count = 0
+                if self.limit is not None:
+                    self.limit = self.limit+1 if self.limit+1 < ceiling else None
+        return min(ceiling, self.limit or ceiling)
+
+
 class Controller:
     def __init__(self):
         self.baseline = None
@@ -190,6 +257,8 @@ class Controller:
         self.temperature_target = 90
         self.temperature_cutoff = 94
         self.guard_short_burst = False
+        self.supply = SupplyGuard()
+        self.limit_reason = ''
         self.fixed_cool_samples = 0
         self.fixed_clamped = False
         self.last_ramp_sample = None
@@ -197,15 +266,22 @@ class Controller:
     def write(self, path, value):
         # Persist ownership before changing hardware, including a process kill
         # between the sysfs write and its readback.
-        self.last[str(path)] = str(value)
+        name = str(path)
+        previous = self.last.get(name)
         if self.baseline:
-            atomic(RUNTIME / 'baseline.json', {**self.baseline, 'last': self.last}, 0o600)
+            pending = self.baseline.setdefault('previous', {})
+            if name in self.baseline['files'] and previous is not None and previous != str(value):
+                pending[name] = previous
+            atomic(RUNTIME / 'baseline.json', {**self.baseline, 'last': {**self.last, name: str(value)}}, 0o600)
+        self.last[name] = str(value)
         path.write_text(str(value) + '\n')
         actual = read(path)
         if actual != str(value):
             if actual is None:
                 raise OSError(f'{path.name}: 暂时无法读回')
             raise RuntimeError(f'{path.name}: 请求 {value}，读回 {actual}')
+        if self.baseline:
+            pending.pop(name, None)
 
     def restore(self):
         # A partially restored policy must never renew EC leases on the next tick.
@@ -226,7 +302,7 @@ class Controller:
                     current = read(Path(name))
                     if current is None and name in self.last:
                         raise OSError(f'{name}: 设备暂时不可读')
-                    if current is not None and current == self.last.get(name):
+                    if current is not None and current in (self.last.get(name), self.baseline.get('previous', {}).get(name)):
                         Path(name).write_text(old + '\n')
                 except OSError as exc:
                     errors.append(str(exc))
@@ -306,6 +382,8 @@ class Controller:
             if active_profile == self.baseline.get('last_profile'):
                 profile = self.baseline['profile']
         preset = self.presets[mode]
+        self.supply = SupplyGuard()
+        self.limit_reason = ''
         self.temperature_target = preset.get('target_c', 90)
         self.temperature_cutoff = preset.get('cutoff_c', 94)
         self.guard_short_burst = mode == 'adaptive' and 'cutoff_c' in preset
@@ -335,9 +413,13 @@ class Controller:
             ceiling = min(ceiling,short_limit)
         self.ceiling = min(preset['pl1'], ceiling)
         self.target = min(12,self.ceiling) if mode in ('adaptive','boost') else self.ceiling
-        self.short_ceiling = None
-        if self.guard_short_burst:
-            self.short_ceiling = short_limit
+        fixed_mode = mode not in ('adaptive', 'boost')
+        self.short_ceiling = short_limit if fixed_mode or self.guard_short_burst else None
+        if fixed_mode and fixed_overheated(temp, measured, self.temperature_cutoff):
+            self.fixed_clamped = True
+            self.last_ramp_sample = (measured or {}).get('received')
+            self.target = min(6, self.ceiling)
+            short_limit = min(short_limit, self.target)
         if mode == 'boost':
             self.short_ceiling = short_limit
             fresh = measured and time.monotonic() - measured['received'] < 8
@@ -353,7 +435,7 @@ class Controller:
         atomic(RUNTIME / 'baseline.json', {**self.baseline, 'last': self.last}, 0o600)
         if previous_limit is None or active_profile != preset['profile']:
             power_profiles.set_active(preset['profile'])
-        self.write(FIRMWARE / 'fan_profile', preset['fan'])
+        self.write(FIRMWARE / 'fan_profile', 0 if self.fixed_clamped else preset['fan'])
         self.write(PSTATE / 'no_turbo', preset['turbo'])
         if self.guard_short_burst:
             live = temperature()
@@ -389,7 +471,7 @@ class Controller:
                     target = min(target, self.target)
                 self.last_ramp_sample = measured['received']
             self.target = target
-        elif temp is None or not 0 < temp < self.temperature_cutoff:
+        elif fixed_overheated(temp, measured, self.temperature_cutoff):
             self.fixed_clamped = True
             self.fixed_cool_samples = 0
             self.last_ramp_sample = (measured or {}).get('received')
@@ -420,10 +502,28 @@ class Controller:
             self.ceiling = min(self.ceiling, actual / 1e6)
             self.target = min(self.target, self.ceiling)
             self.error = '检测到外部温控降低功耗，已遵从；重新选择模式可重新评估。'
-        desired = int(self.target*1e6)
+        source = self.ceiling
+        if self.mode in ('performance', 'adaptive') and self.temperature_cutoff == 85:
+            try:
+                care = json.loads((RUNTIME/'battery-care.json').read_text())
+            except (OSError, ValueError):
+                care = {}
+            source = self.supply.update(care, time.time(), self.ceiling, self.target)
+        desired = int(min(self.target, source)*1e6)
+        self.limit_reason = ''
+        if temp is None or not fresh:
+            self.limit_reason = '等待温度采样'
+        elif self.fixed_clamped or temp >= self.temperature_target:
+            self.limit_reason = '温度保护'
+        elif source < self.ceiling and source <= self.target:
+            self.limit_reason = '接电时电池持续放电'
+        elif self.target < self.ceiling:
+            self.limit_reason = '逐步调节'
+        elif self.ceiling < self.presets.get(self.mode, {}).get('pl1', 0):
+            self.limit_reason = '平台上限'
         if actual != desired:
             self.write(path, desired)
-        allowed = False
+        allowed = self.mode not in ('adaptive', 'boost') and not self.fixed_clamped
         if self.mode == 'boost':
             active = read(FIRMWARE / 'performance_lease') == '1'
             reason = read(FIRMWARE / 'lease_reason')
@@ -466,6 +566,8 @@ class Controller:
                 self.short_ceiling = min(self.short_ceiling, actual_short / 1e6)
                 self.baseline['files'][str(short_path)] = str(actual_short)
             limit = self.short_ceiling if allowed else min(self.short_ceiling, self.target)
+            if source < self.ceiling:
+                limit = min(limit, source)
             if actual_short != int(limit * 1e6):
                 self.write(short_path, int(limit * 1e6))
         atomic(RUNTIME / 'baseline.json', {**self.baseline, 'last': self.last}, 0o600)
@@ -564,6 +666,8 @@ def run():
     state_writer = JsonWriter(RUNTIME/'power.json',heartbeat=5)
     def base_fan():
         if controller.mode in controller.presets:
+            if controller.fixed_clamped:
+                return 0
             return controller.presets[controller.mode]['fan']
         try:
             return int(json.loads(Path('/etc/panasonic-on-ubuntu/fan.json').read_text())['profile'])
@@ -626,13 +730,17 @@ def run():
     records = StateLog()
     wall_offset=time.time()-time.monotonic()
     # Optical lifecycle is managed by its independent system service.
+    # A service restart can leave a recent sample from the previous instance.
+    (RUNTIME/'power.json').unlink(missing_ok=True)
     notify('READY=1')
     try:
         while not stopping:
             new_offset=time.time()-time.monotonic()
             if abs(new_offset-wall_offset)>5:
                 start_sampler('resume or clock change')
+                package_zones.cache_clear()
                 fan.temperature_reader.paths.clear()
+                fan.reset_sampling()
                 ssd.invalidate()
             wall_offset=new_offset
             sampling_age=time.monotonic()-(measured['received'] if measured else last_start)
@@ -660,9 +768,11 @@ def run():
                     log.warning('config rejected: %s',exc)
                 handler.flush()
                 os.fsync(handler.stream.fileno())
-            for key, _ in selector.select(timeout=0 if changed else 2):
+            requested = changed
+            for key, _ in selector.select(timeout=0 if changed else 2.05):
                 if key.fileobj is wake:
                     wake.recv(64)
+                    requested = True
                     continue
                 chunk = os.read(key.fileobj.fileno(), 16384).decode(errors='replace')
                 if not chunk:
@@ -700,8 +810,10 @@ def run():
             state['ec_lease'] = read(FIRMWARE / 'performance_lease') == '1'
             state['lease_reason'] = read(FIRMWARE / 'lease_reason')
             state['kernel_guard_c'] = int(read(Path('/sys/module/pou_firmware/parameters/lease_cutoff_c'),'0')) or None
+            state['limit_reason'] = controller.limit_reason if controller.mode != 'system' else ''
             state['maximum_w'] = controller.ceiling if controller.mode != 'system' else None
             state['requested_mode'] = desired_mode
+            state['restore_pending'] = controller.mode == 'system' and controller.baseline is not None
             state['retry_pending'] = retry.deadline is not None
             state['profile_retry_pending'] = retry.deadline is not None and retry.profiles_unavailable
             state['request_id'] = request_id
@@ -712,7 +824,12 @@ def run():
             state['no_turbo'] = read(PSTATE / 'no_turbo')
             try:
                 performance_fan = controller.presets.get(controller.mode, {}).get('fan_policy') == 'performance'
-                state['fan'] = fan.tick(base_fan(), performance=performance_fan)
+                light_load = (not requested and not controller.fixed_clamped and not controller.error
+                              and controller.mode in ('balanced', 'eco') and fresh
+                              and 0 <= time.monotonic() - measured['received'] < 3
+                              and measured['busy_percent'] < 10 and measured['watts'] < 8
+                              and 0 < measured['temperature'] < 55)
+                state['fan'] = fan.tick(base_fan(), performance=performance_fan, light_load=light_load)
             except (OSError, ValueError, TypeError) as exc:
                 try:
                     fan.release()

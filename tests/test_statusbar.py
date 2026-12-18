@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from panasonic_on_ubuntu import statusbar
+from panasonic_on_ubuntu.proc_metrics import cpu_counters, memory_usage
 
 
 class StatusbarTests(unittest.TestCase):
@@ -42,6 +43,35 @@ class StatusbarTests(unittest.TestCase):
     def test_external_power_estimate_requires_platform_power(self):
         self.assertEqual(statusbar.render(['remaining'],{'energy':30,'platform_power':10}),'约 3h')
         self.assertEqual(statusbar.render(['remaining'],{'energy':30,'cpu_power':2}),'')
+
+    def test_remaining_time_only_reads_platform_power_when_needed(self):
+        fields = {'status': {'value': 'Discharging'}, 'energy_now': {'value': '20000000'},
+                  'time_to_empty_now': {'value': '3600'}}
+        snapshot = {'batteries': [{'fields': fields}]}
+        readout = statusbar.FallbackReadout()
+        with patch.object(statusbar, 'load', return_value=['remaining']), \
+                patch('panasonic_on_ubuntu.power.status', return_value={'sample': {'platform_w': 10}}) as power:
+            self.assertEqual(readout.collect(snapshot), '剩余 1h')
+            power.assert_not_called()
+            del fields['time_to_empty_now']
+            self.assertEqual(readout.collect(snapshot), '剩余 2h')
+            power.assert_called_once()
+            self.assertEqual(readout.collect(snapshot, power={'sample': {'platform_w': 20}}), '剩余 1h')
+            power.assert_called_once()
+
+    def test_cpu_and_memory_parsers_ignore_unrelated_rows_and_guest_ticks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'stat'
+            path.write_text('cpu  10 2 3 20 4 2 2 1 5 1\ncpu0 99999\n')
+            self.assertEqual(cpu_counters(path), (44, 24))
+            path.write_text('cpu0  1 2 3 4\n')
+            with self.assertRaises(ValueError):
+                cpu_counters(path)
+            path.write_text('MemTotal: 1000 kB\nMemFree: 50 kB\nMemAvailable: 250 kB\nOther: unknown\n')
+            self.assertEqual(memory_usage(path), (1000, 75))
+            path.write_text('MemTotal: 100 kB\nMemAvailable: 101 kB\n')
+            with self.assertRaises(ValueError):
+                memory_usage(path)
 
     def test_icon_choice_defaults_on_and_survives_item_changes(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,XDG_CONFIG_HOME=directory):

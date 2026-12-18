@@ -1,10 +1,16 @@
 """Immediate GNOME night-light controls with bidirectional settings updates."""
 from gi.repository import Gtk,Gio
+from .desktop import optional_settings
 
 
 def build(app,page):
     from .dashboard import box,label
-    settings=Gio.Settings.new('org.gnome.settings-daemon.plugins.color')
+    settings = optional_settings('org.gnome.settings-daemon.plugins.color',
+                                 'night-light-enabled', 'night-light-schedule-automatic',
+                                 'night-light-schedule-from', 'night-light-schedule-to',
+                                 'night-light-temperature')
+    if settings is None:
+        return
     app.color_settings=settings
     card=app.card(page,'夜灯')
     def toggle(title,key):

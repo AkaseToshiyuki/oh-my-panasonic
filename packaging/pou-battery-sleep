@@ -5,10 +5,11 @@ case "$1" in
         rm -f -- "$state"
         if systemctl is-active --quiet pou-battery.service; then
             install -m 600 /dev/null "$state"
-            timeout 15s systemctl stop pou-battery.service
-            if [ "$2" = suspend ]; then
-                /usr/bin/python3 -I -m panasonic_on_ubuntu.care arm-suspend
-            fi
+            timeout 15s systemctl stop pou-battery.service || exit $?
+            case "${SYSTEMD_SLEEP_ACTION:-$2}" in
+                suspend) /usr/bin/python3 -I -m panasonic_on_ubuntu.care arm-suspend ;;
+                *) /usr/bin/python3 -I -m panasonic_on_ubuntu.care arm-hibernate ;;
+            esac
         fi
         ;;
     post)

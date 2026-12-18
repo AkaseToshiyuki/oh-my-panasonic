@@ -7,8 +7,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: sudo apt-get update && sudo apt-get install -y python3-gi python3-gi-cairo python3-evdev python3-pulsectl gir1.2-nm-1.0 gir1.2-gtk-4.0 gir1.2-adw-1
+      - run: sudo apt-get update && sudo apt-get install -y python3-gi python3-gi-cairo python3-evdev python3-pulsectl gir1.2-nm-1.0 gir1.2-gtk-4.0 gir1.2-adw-1 xvfb xauth dbus-daemon fonts-noto-cjk librsvg2-common adwaita-icon-theme
       - run: PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Check dashboard startup, layout, keyboard navigation and sliders
+        run: |
+          for script in gui_smoke gui_layout_check gui_slider_check; do
+            dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24' /usr/bin/python3 "tools/$script.py"
+          done
+        env:
+          PYTHONPATH: src
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+          GTK_A11Y: none
       - run: python3 tools/check_release.py
       - run: node tests/test_statusbar.mjs
   wheelpad:

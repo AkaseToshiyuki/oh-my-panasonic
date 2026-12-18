@@ -58,9 +58,33 @@ def save_sample(data):
         conn.execute('DELETE FROM samples WHERE ts < ?', (data['timestamp'] - 30 * 86400,))
 
 
+def _valid_pack(pack):
+    if not isinstance(pack, dict) or not isinstance(pack.get('metrics', {}), dict):
+        return False
+    fields = pack.get('fields', {})
+    return isinstance(fields, dict) and all(isinstance(field, dict) for field in fields.values())
+
+
 def history(hours=24):
+    now = int(time.time())
     with database() as conn:
-        return [json.loads(row[0]) for row in conn.execute('SELECT data FROM samples WHERE ts >= ? ORDER BY ts', (int(time.time()) - hours * 3600,))]
+        rows = conn.execute('SELECT ts, data FROM samples WHERE ts BETWEEN ? AND ? ORDER BY ts',
+                            (now - hours * 3600, now))
+        samples = []
+        for stamp, payload in rows:
+            try:
+                sample = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(sample, dict) or not isinstance(sample.get('batteries'), list):
+                continue
+            if not isinstance(sample.get('power_input', {}), dict):
+                continue
+            if not all(_valid_pack(pack) for pack in sample['batteries']):
+                continue
+            sample['timestamp'] = stamp
+            samples.append(sample)
+        return samples
 
 
 def monitor_once():

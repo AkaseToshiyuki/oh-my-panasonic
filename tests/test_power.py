@@ -1,5 +1,29 @@
 import errno
+import json
+import runpy
+from contextlib import nullcontext
+from types import SimpleNamespace
 import unittest
+
+
+class SupplyTests(unittest.TestCase):
+    def test_requires_distinct_samples_and_excludes_forced_discharge(self):
+        from panasonic_on_ubuntu.power import SupplyGuard
+        guard = SupplyGuard()
+        data = dict(timestamp=10, phase='charging', driver_mode=0, error='',
+                    sample=dict(status='Discharging', watts=4.5, ac=True, present=True))
+        self.assertEqual(guard.update(data, 11, 35, 35), 35)
+        self.assertEqual(guard.update(data, 13, 35, 35), 35)
+        data['timestamp'] = 15
+        self.assertEqual(guard.update(data, 15, 35, 35), 30)
+        data['sample']['status'] = 'Charging'
+        data['timestamp'] = 20
+        self.assertEqual(guard.update(data, 20, 35, 35), 31)
+        self.assertEqual(guard.update(data, 38, 35, 35), 35)
+        data['sample']['status'] = 'Discharging'
+        for t in (40,45,50):
+            self.assertEqual(guard.update(dict(data, timestamp=t, driver_mode=2), t, 35, 35), 35)
+
 import time
 import tempfile
 from pathlib import Path
@@ -9,6 +33,134 @@ from panasonic_on_ubuntu.power import thermal_target, Controller
 
 
 class ThermalGuardTests(unittest.TestCase):
+    def test_package_zone_cache_never_reuses_a_temperature(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(power, 'THERMAL', Path(folder)):
+            zone = Path(folder)/'thermal_zone1'
+            zone.mkdir()
+            (zone/'type').write_text('x86_pkg_temp')
+            (zone/'temp').write_text('39000')
+            power.package_zones.cache_clear()
+            self.assertEqual(power.temperature(), 39)
+            (zone/'temp').write_text('85000')
+            self.assertEqual(power.temperature(), 85)
+            self.assertEqual(power.package_zones.cache_info().hits, 1)
+            (zone/'type').write_text('different')
+            self.assertIsNone(power.temperature())
+            (zone/'type').write_text('x86_pkg_temp')
+            (zone/'temp').write_text('invalid')
+            self.assertIsNone(power.temperature())
+            (zone/'temp').write_text('51000')
+            self.assertEqual(power.temperature(), 51)
+            (zone/'temp').unlink()
+            self.assertIsNone(power.temperature())
+
+    def test_snapshot_rejects_future_and_malformed_readings(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(power, 'RUNTIME', Path(directory)), \
+                patch.object(power.time, 'time', return_value=100), patch.object(power.time, 'monotonic', return_value=40):
+            for stamp, received, stale in [(100, 40, False), (103, 40, True), (100, 41, True),
+                                           (100, None, True), (87, 40, True), (100, 31, True)]:
+                (power.RUNTIME / 'power.json').write_text(json.dumps({
+                    'timestamp': stamp, 'mode': 'adaptive', 'sample': {'received': received}}))
+                result = power.status()
+                self.assertEqual(result['stale'], stale, (stamp, received))
+                self.assertEqual(result['mode'], 'adaptive')
+            (power.RUNTIME / 'power.json').write_text('[]')
+            self.assertTrue(power.status()['stale'])
+
+    def test_suspend_gap_and_bad_rows_do_not_distort_five_minute_charts(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(power, 'RUNTIME', Path(directory)), \
+                patch.object(power.time, 'time', return_value=1000):
+            rows = [None, [], [699, 9], [700, 0], [999, float('nan'), 1250], [1003, 8]]
+            (power.RUNTIME / 'power.json').write_text(json.dumps({'timestamp': 1000, 'history': rows}))
+            data = power.status()
+            self.assertEqual(data['history'], [[700, 0], [999, None, 1250]])
+            json.dumps(data, allow_nan=False)
+
+    def test_fixed_preset_clamps_both_windows_on_entry_and_during_operation(self):
+        for presets in (power.PRESETS, power.SR3_PRESETS):
+            for mode in ('eco','balanced','performance'):
+                with self.subTest(model=presets['performance']['pl1'], mode=mode), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    long = root/'constraint_0_power_limit_uw'
+                    short = root/'constraint_1_power_limit_uw'
+                    for path, value in {long:35000000, short:55000000, root/'fan_profile':1,
+                                        root/'no_turbo':0, root/'enabled':1}.items():
+                        path.write_text(str(value))
+                    with patch.multiple(power, RAPL=root, FIRMWARE=root, PSTATE=root, RUNTIME=root), \
+                            patch.object(power, 'model_presets', return_value=presets), \
+                            patch.object(power, 'temperature', return_value=85 if presets is power.SR3_PRESETS else 94) as sensor, \
+                            patch.object(power.time, 'monotonic', return_value=100) as clock, \
+                            patch.object(power.power_profiles, 'get_active', return_value='balanced'), \
+                            patch.object(power.power_profiles, 'set_active'):
+                        controller = Controller()
+                        controller.apply(mode)
+                        self.assertEqual((int(long.read_text()), int(short.read_text())), (6000000,6000000))
+                        sensor.return_value = 40
+                        sample = {'received':100, 'temperature':40}
+                        for _ in range(3):
+                            controller.tick(sample)
+                        self.assertEqual(int(short.read_text()), 6000000)
+                        for stamp in range(102,132,2):
+                            clock.return_value = stamp
+                            controller.tick(dict(sample, received=stamp))
+                        nominal = (presets[mode]['pl1']*1000000, presets[mode]['pl2']*1000000)
+                        self.assertEqual((int(long.read_text()), int(short.read_text())), nominal)
+                        controller.tick({'received':110,'temperature':95})
+                        self.assertEqual((int(long.read_text()), int(short.read_text())), nominal)
+                        controller.tick({'received':130,'temperature':95})
+                        self.assertEqual((int(long.read_text()), int(short.read_text())), (6000000,6000000))
+                        # Firmware can reset the limits while the sensor is unavailable.
+                        sensor.return_value = None
+                        long.write_text('35000000')
+                        short.write_text('55000000')
+                        controller.tick(None)
+                        self.assertEqual((int(long.read_text()), int(short.read_text())), (6000000,6000000))
+                        long.write_text('4000000')
+                        short.write_text('5000000')
+                        controller.tick(None)
+                        sensor.return_value = 40
+                        for stamp in range(132,140,2):
+                            clock.return_value = stamp
+                            controller.tick(dict(sample, received=stamp))
+                        controller.apply('system')
+                        controller.tick(None)
+                        self.assertEqual((int(long.read_text()), int(short.read_text())), (4000000,5000000))
+
+    def test_cpu_helper_rejects_incomplete_system_restore(self):
+        lock = SimpleNamespace(private_lock=lambda name: nullcontext())
+        with patch.dict('sys.modules', {'panasonic_on_ubuntu.private_lock':lock}):
+            main = runpy.run_path(str(Path(__file__).resolve().parents[1]/'packaging/pou-control'))['main']
+        status = dict(mode='system', request_id='test', timestamp=time.time(), restore_pending=True, error='offline')
+        with tempfile.TemporaryDirectory() as directory, patch.dict(main.__globals__,BASE=Path(directory),run=lambda *_:None), \
+                patch('sys.argv',['pou-control','cpu','system']), patch('os.geteuid',return_value=0,create=True), \
+                patch('socket.socket'), patch('socket.AF_UNIX',1,create=True), patch('time.sleep'), \
+                patch.object(main.__globals__['uuid'],'uuid4',return_value=SimpleNamespace(hex='test')), \
+                patch.object(Path,'read_text',return_value=json.dumps(status)):
+            with self.assertRaisesRegex(RuntimeError, 'offline'):
+                main()
+
+    def test_interrupted_second_write_restores_only_owned_limits_after_restart(self):
+        for value, expected in [(12000000,28000000), (6000000,28000000), (4000000,4000000)]:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root/'constraint_0_power_limit_uw'
+                path.write_text('12000000')
+                controller = Controller()
+                controller.baseline = {'files':{str(path):'28000000'},'profile':'balanced','last_profile':'performance'}
+                controller.last[str(path)] = '12000000'
+                write_text = Path.write_text
+                def interrupt(file, data, *args, **kwargs):
+                    if file == path:
+                        raise OSError('interrupted before readback')
+                    return write_text(file, data, *args, **kwargs)
+                with patch.multiple(power, RAPL=root, RUNTIME=root, FIRMWARE=root), \
+                        patch.object(power.power_profiles, 'get_active', return_value='balanced'):
+                    with patch.object(Path, 'write_text', interrupt), self.assertRaises(OSError):
+                        controller.write(path, 6000000)
+                    path.write_text(str(value))
+                    power.recover_cpu()
+                    self.assertEqual(int(path.read_text()), expected)
+
     def test_stop_only_tolerates_missing_profile_service_during_shutdown(self):
         unavailable=power.power_profiles.ProfilesUnavailable('offline')
         with patch.object(power,'recover',side_effect=unavailable),patch.object(power.subprocess,'run') as query:

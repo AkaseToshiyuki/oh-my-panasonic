@@ -24,6 +24,14 @@ class HabitTests(unittest.TestCase):
         self.assertIsNone(predict([events[0],events[0],events[0]],now))
         self.assertIsNone(predict(events[:2]+[events[2]+7200],now))
         self.assertIsNone(predict(events+[events[0]+7200],now))
+    def test_one_outlier_requires_four_consistent_weeks(self):
+        now, events = self.series()
+        events.append(now-28*86400+21600)
+        self.assertIsNone(predict(events, now))
+        events.append(now-35*86400+7200)
+        self.assertEqual(predict(events, now)['observations'], 4)
+        self.assertIsNone(predict(events+[now-42*86400+21600], now))
+
     def test_observe_requires_ten_minutes_of_confirmed_battery_use(self):
         with tempfile.TemporaryDirectory() as directory:
             tracker=Habits(Path(directory)/'history.json')
