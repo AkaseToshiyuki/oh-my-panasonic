@@ -63,6 +63,51 @@ def unload():
             run('rmmod', module)
 
 
+def stale_modules(modules, sys_modules=Path('/sys/module')):
+    # modprobe succeeds without replacing an early-boot copy that is already loaded.
+    for module in modules:
+        loaded = sys_modules / module
+        if not loaded.is_dir():
+            continue
+        for field in ('version', 'srcversion'):
+            attr = loaded / field
+            if not attr.is_file():
+                continue
+            saved = subprocess.check_output(['modinfo', '-F', field, module], text=True).strip()
+            if saved and attr.read_text().strip() != saved:
+                return True
+    return False
+
+
+def embedded_images(kernels, boot=Path('/boot')):
+    result = []
+    for release in kernels:
+        if not re.fullmatch(r'[\w.+-]+', release):
+            raise ValueError('无效的内核版本')
+        image = boot / f'initrd.img-{release}'
+        if not image.is_file():
+            continue
+        tool = shutil.which('lsinitramfs') or shutil.which('lsinitrd')
+        if not tool:
+            raise RuntimeError('无法检查启动镜像中的驱动')
+        contents = subprocess.check_output([tool, str(image)], text=True, errors='replace')
+        if re.search(r'/pou_(battery|firmware|sr3_fan)\.ko(?:\.(?:gz|xz|zst))?$', contents, re.M):
+            result.append(release)
+    return result
+
+
+def refresh_images(kernels, boot=Path('/boot')):
+    for release in kernels:
+        if not re.fullmatch(r'[\w.+-]+', release):
+            raise ValueError('无效的内核版本')
+        image = boot / f'initrd.img-{release}'
+        before = image.stat()
+        run('nice', '-n', '15', 'update-initramfs', '-u', '-k', release)
+        after = image.stat()
+        if not after.st_size or (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns):
+            raise RuntimeError(f'启动镜像未更新：{release}')
+
+
 def kernel_targets(running, boot=Path('/boot'), modules=Path('/lib/modules')):
     targets = [running]
     for image in sorted(boot.glob('vmlinuz-*')):
@@ -120,12 +165,23 @@ def rollback():
         LOAD.write_text(data['autoload'])
     for module in data['loaded']:
         run('modprobe',module)
+    refresh_images(data.get('refresh', []))
     manifest.unlink()
 
 
 def finish():
     if not TX.is_dir():
         return
+    manifest = TX/'switch.json'
+    if manifest.is_file():
+        data = json.loads(manifest.read_text())
+        images = embedded_images(data['kernels'])
+        if images:
+            # Keep rollback active until every affected image has been rebuilt.
+            from .care import atomic
+            data['refresh'] = images
+            atomic(manifest, data)
+            refresh_images(images)
     # Configuration and service startup have succeeded. Never remove a working
     # candidate as a consequence of a later failure to retire old sources.
     (TX/'switch.json').unlink(missing_ok=True)
@@ -168,13 +224,15 @@ def install():
     present = installed_kernels(name,version)
     old = [(n,v,k) for n,v in (*LEGACY,*BACKENDS.values()) if (n,v)!=(name,version)
            for k in installed_kernels(n,v) if k in kernels]
-    if old or any(k not in present for k in kernels):
+    switch = bool(old or any(k not in present for k in kernels) or stale_modules(modules))
+    if switch or TX.is_dir():
         TX.mkdir(parents=True,mode=0o700,exist_ok=True)
         data = dict(candidate=(name,version), previous_candidate=present,kernels=kernels,old=old,
                     loaded=[m for m in ('pou_firmware','pou_sr3_fan','pou_battery') if (Path('/sys/module')/m).exists()],
                     autoload=LOAD.read_text() if LOAD.is_file() else None)
         from .care import atomic
         atomic(TX/'switch.json',data)
+    if switch:
         unload()
         for n,v,k in old:
             run('dkms','uninstall','-m',n,'-v',v,'-k',k)
@@ -183,6 +241,8 @@ def install():
                 run('dkms', 'install', '-m', name, '-v', version, '-k', kernel)
     for module in modules:
         run('modprobe', module)
+    if stale_modules(modules):
+        raise RuntimeError('运行中的驱动与已安装版本不一致')
     LOAD.parent.mkdir(parents=True, exist_ok=True)
     LOAD.write_text('\n'.join(modules)+'\n')
     LOAD.chmod(0o644)
@@ -191,11 +251,14 @@ def install():
 
 
 def remove():
+    affected = {k for n, v in (*BACKENDS.values(), *LEGACY) for k in installed_kernels(n, v)}
+    images = embedded_images(sorted(affected))
     unload()
     for name, version in (*BACKENDS.values(), *LEGACY):
         if registered(name, version):
             run('dkms', 'remove', '-m', name, '-v', version, '--all')
     LOAD.unlink(missing_ok=True)
+    refresh_images(images)
     run('systemctl', 'disable', '--now', 'pou-firmware-restore.service')
 
 

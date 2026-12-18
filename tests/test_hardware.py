@@ -5,6 +5,62 @@ from panasonic_on_ubuntu import hardware
 
 
 class HardwareTests(unittest.TestCase):
+    def test_early_boot_version_and_source_mismatch(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module = root/'pou_battery'
+            module.mkdir()
+            (module/'version').write_text('0.8.5')
+            (module/'srcversion').write_text('OLD')
+            with patch.object(hardware.subprocess,'check_output',side_effect=['0.8.5','NEW','0.8.5','NEW']):
+                self.assertTrue(hardware.stale_modules(['pou_battery'],root))
+                (module/'srcversion').write_text('NEW')
+                self.assertFalse(hardware.stale_modules(['pou_battery'],root))
+
+    def test_only_images_with_early_drivers_get_refreshed(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for release in ('a','b','c'):
+                (root/('initrd.img-'+release)).write_bytes(b'old')
+            with patch.object(hardware.shutil,'which',return_value='lsinitramfs'), \
+                    patch.object(hardware.subprocess,'check_output',side_effect=[
+                        'usr/lib/modules/a/updates/dkms/pou_sr3_fan.ko.zst\n',
+                        'lib/modules/b/kernel/pou_other.ko\n',
+                        'lib/modules/c/updates/dkms/pou_firmware.ko.xz\n']):
+                targets=hardware.embedded_images(['a','b','c','missing'],root)
+            self.assertEqual(targets,['a','c'])
+            with patch.object(hardware,'run') as run:
+                with self.assertRaises(RuntimeError):
+                    hardware.refresh_images(targets,root)
+                run.assert_called_once_with('nice','-n','15','update-initramfs','-u','-k','a')
+            with self.assertRaises(ValueError):
+                hardware.refresh_images(['../invalid'],root)
+
+    def test_same_version_stale_boot_drivers_reload_without_dkms_reinstall(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with patch.multiple(hardware, TX=root/'tx', LOAD=root/'load', SOURCES=root/'src'), \
+                    patch.object(hardware,'kernel_targets',return_value=['k']), \
+                    patch.object(hardware,'registered',return_value=True), \
+                    patch.object(hardware,'installed_kernels',side_effect=lambda n,v: ['k'] if (n,v)==hardware.BACKENDS['sr3'] else []), \
+                    patch.object(hardware,'selection',return_value=('sr3',['pou_sr3_fan','pou_battery'])), \
+                    patch.object(hardware,'stale_modules',side_effect=[True,False]), \
+                    patch.object(hardware,'unload') as unload, patch.object(hardware,'run') as run, \
+                    patch.object(hardware,'embedded_images',return_value=['k']), \
+                    patch.object(hardware,'refresh_images',side_effect=[RuntimeError('image failure'),None]) as refresh:
+                hardware.install()
+                unload.assert_called_once()
+                self.assertFalse(any(c.args[:2]==('dkms','install') for c in run.call_args_list))
+                with self.assertRaises(RuntimeError):
+                    hardware.finish()
+                self.assertTrue((hardware.TX/'switch.json').is_file())
+                hardware.rollback()
+                self.assertEqual(refresh.call_args_list,[call(['k']),call(['k'])])
+                self.assertFalse((hardware.TX/'switch.json').exists())
+
     def test_pending_bootable_kernel_with_headers_is_also_built(self):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
@@ -36,7 +92,7 @@ class HardwareTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
             load=Path(directory)/'modules.conf'
-            with patch.object(hardware,'TX',Path(directory)/'transaction'),patch.object(hardware,'LOAD',load),patch.object(hardware,'selection',return_value=('sr3',['pou_sr3_fan','pou_battery'])),patch.object(hardware,'registered',return_value=False),patch.object(hardware,'unload'),patch.object(hardware,'run') as run:
+            with patch.object(hardware,'TX',Path(directory)/'transaction'),patch.object(hardware,'LOAD',load),patch.object(hardware,'selection',return_value=('sr3',['pou_sr3_fan','pou_battery'])),patch.object(hardware,'registered',return_value=False),patch.object(hardware,'unload'),patch.object(hardware,'stale_modules',return_value=False),patch.object(hardware,'run') as run:
                 hardware.install()
             self.assertEqual(load.read_text(),'pou_sr3_fan\npou_battery\n')
             self.assertIn(call('modprobe','pou_sr3_fan'),run.call_args_list)
