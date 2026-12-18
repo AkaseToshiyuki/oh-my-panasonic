@@ -44,6 +44,18 @@ def chart_points(rows, column=1):
     return points
 
 
+def chart_summary(points, unit, active_only=False):
+    if not points:
+        return ''
+    peak = max(value for _, value in points)
+    if active_only and peak <= 0:
+        return ''
+    latest = f'最近 {points[-1][1]:.3g} {unit}'
+    if len(points) < 2:
+        return latest
+    return f'{latest}　峰值 {peak:.3g} {unit}'
+
+
 def box(vertical=True, spacing=12):
     return Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL, spacing=spacing)
 
@@ -63,9 +75,25 @@ class Chart(Gtk.DrawingArea):
     def __init__(self, maximum, unit):
         super().__init__(content_height=135, hexpand=True, css_classes=['pou-chart'])
         self.points, self.maximum, self.unit = [], maximum, unit
+        self.axis_left = None
         self.set_draw_func(self.draw)
+        self.set_has_tooltip(True)
+        self.connect('query-tooltip', self.point_tooltip)
+
+    def point_tooltip(self, area, x, y, keyboard, tooltip):
+        if keyboard or self.axis_left is None or len(self.points) < 2:
+            return False
+        width = self.get_width() - self.axis_left
+        if width <= 0 or not self.axis_left <= x <= self.get_width():
+            return False
+        start, end = self.points[0][0], self.points[-1][0]
+        target = start + (x - self.axis_left) / width * max(1, end - start)
+        stamp, value = min(self.points, key=lambda p: abs(p[0] - target))
+        tooltip.set_text(f'{datetime.fromtimestamp(stamp):%H:%M:%S}   {value:.3g} {self.unit}')
+        return True
 
     def draw(self, area, cr, width, height):
+        self.axis_left = None
         peak = max((p[1] for p in self.points), default=0)
         maximum = self.maximum or 1
         if peak > 0 and (not self.maximum or peak > maximum):
@@ -78,6 +106,7 @@ class Chart(Gtk.DrawingArea):
         top, bottom = line_height / 2, height - line_height - 7
         if width <= left or bottom <= top or len(self.points) < 2:
             return
+        self.axis_left = left
         style = self.get_style_context()
         color = style.get_color()
         for layout, fraction in zip(layouts, (0, .5, 1)):
@@ -356,17 +385,20 @@ class App(Adw.Application):
 
             self.updaters.append(update)
 
-    def chart(self,parent,title,getter,maximum,unit,*,column=1):
+    def chart(self,parent,title,getter,maximum,unit,*,column=1,active_only=False):
         card=self.card(parent,title);area=Chart(maximum,unit);card.append(area)
         reading=label('', 'pou-note');card.append(reading)
         def update():
             points = chart_points(getter(), column)
-            changed = points != area.points
+            if points == area.points and card.get_visible() == bool(reading.get_label()):
+                return
             area.points = points
-            card.set_visible(bool(area.points))
-            area.set_visible(len(area.points)>1)
-            reading.set_label(f'最近 {area.points[-1][1]:.3g} {unit}' if area.points else '')
-            if changed:area.queue_draw()
+            summary = chart_summary(points, unit, active_only)
+            card.set_visible(bool(summary))
+            area.set_visible(len(points) > 1)
+            reading.set_label(summary)
+            if summary:
+                area.queue_draw()
         self.updaters.append(update)
 
     def live_writer(self):
@@ -641,8 +673,8 @@ class App(Adw.Application):
                                 lambda:self.control('battery','care' if self.get('care','config','mode')=='system' else 'system'))])
             self.text(card,lambda:self.get('care','error') or '')
             self.chart(page,'电量历史 · 最近 24 小时 / %',lambda:self.get('battery_history') or [],100,'%')
-            self.chart(page,'电池放电功率 · 最近 1 小时 / W',lambda:self.get('discharge_power_history') or [],None,'W')
-            self.chart(page,'电池充电功率 · 最近 1 小时 / W',lambda:self.get('charge_power_history') or [],None,'W')
+            self.chart(page,'电池放电功率 · 最近 1 小时 / W',lambda:self.get('discharge_power_history') or [],None,'W',active_only=True)
+            self.chart(page,'电池充电功率 · 最近 1 小时 / W',lambda:self.get('charge_power_history') or [],None,'W',active_only=True)
             card=self.card(page,'容量与状态')
             self.stat(card,'累计充电指数',lambda:self.battery('metrics','charge_index') if self.battery('metrics','cycle_count') is None else None)
             self.stat(card,'电池循环次数',lambda:self.battery('metrics','cycle_count'))

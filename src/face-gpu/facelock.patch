@@ -633,3 +633,130 @@ index 0000000..97d9bdb
 +        unsafe { pou_ov_destroy(self.handle.as_ptr()) }
 +    }
 +}
+diff --git a/crates/facelock-tpm/src/sealing.rs b/crates/facelock-tpm/src/sealing.rs
+--- a/crates/facelock-tpm/src/sealing.rs
++++ b/crates/facelock-tpm/src/sealing.rs
+@@ -60,5 +60,5 @@
+     /// The TCTI string is typically `"device:/dev/tpmrm0"` for the kernel resource
+     /// manager, or `"swtpm:host=localhost,port=2321"` for a software TPM.
+-    pub fn new(tcti: &str) -> Result<Self> {
++    fn open_context(tcti: &str) -> Result<tss_esapi::Context> {
+         use tss_esapi::tcti_ldr::TctiNameConf;
+
+@@ -67,6 +67,10 @@
+             .map_err(|e| FacelockError::Tpm(format!("invalid TCTI string '{tcti}': {e}")))?;
+
+-        let mut context = tss_esapi::Context::new(tcti_conf)
+-            .map_err(|e| FacelockError::Tpm(format!("failed to create TPM context: {e}")))?;
++        tss_esapi::Context::new(tcti_conf)
++            .map_err(|e| FacelockError::Tpm(format!("failed to create TPM context: {e}")))
++    }
++
++    pub fn new(tcti: &str) -> Result<Self> {
++        let mut context = Self::open_context(tcti)?;
+
+         let primary_key = Self::create_primary(&mut context)?;
+@@ -357,5 +361,5 @@
+
+     /// Create an ECC P-256 primary key under the storage hierarchy.
+-    fn create_primary(context: &mut tss_esapi::Context) -> Result<tss_esapi::handles::KeyHandle> {
++    fn primary_template() -> Result<tss_esapi::structures::Public> {
+         use tss_esapi::{
+             attributes::ObjectAttributesBuilder,
+@@ -363,5 +367,4 @@
+                 algorithm::{HashingAlgorithm, PublicAlgorithm},
+                 ecc::EccCurve,
+-                reserved_handles::Hierarchy,
+             },
+             structures::{
+@@ -402,4 +405,10 @@
+             .map_err(|e| FacelockError::Tpm(format!("failed to build primary public: {e}")))?;
+
++        Ok(public)
++    }
++
++    fn create_primary(context: &mut tss_esapi::Context) -> Result<tss_esapi::handles::KeyHandle> {
++        use tss_esapi::interface_types::reserved_handles::Hierarchy;
++        let public = Self::primary_template()?;
+         let primary = context
+             .execute_with_nullauth_session(|ctx| {
+@@ -409,4 +418,34 @@
+
+         Ok(primary.key_handle)
++    }
++
++    /// One authentication attempt, no state shared across processes or users.
++    pub fn unseal_key_once(tcti: &str, path: &Path) -> Result<[u8; 32]> {
++        use tss_esapi::interface_types::reserved_handles::Hierarchy;
++
++        let blob = std::fs::read(path)
++            .map_err(|e| FacelockError::Tpm(format!("failed to read sealed key: {e}")))?;
++        let (pcr, public_bytes, private_bytes) = parse_sealed_blob(&blob)?;
++        let size_error = |_| FacelockError::Tpm("invalid unsealed key size".into());
++        if pcr.is_some() {
++            // The policy path must replay the exact PCR selection on every attempt.
++            let bytes = ZeroizingBytes::new(Self::new(tcti)?.unseal_bytes(&blob)?);
++            return bytes.as_slice().try_into().map_err(size_error);
++        }
++        let template = Self::primary_template()?;
++        let public = deserialize_public(public_bytes)?;
++        let private = deserialize_private(private_bytes)?;
++        let mut context = Self::open_context(tcti)?;
++        // Keep the encrypted HMAC session for this sequence only. The context
++        // owns all remaining handles on each error path.
++        let data = context.execute_with_nullauth_session(|ctx| -> tss_esapi::Result<_> {
++            let primary = ctx.create_primary(Hierarchy::Owner, template, None, None, None, None)?;
++            let object = ctx.load(primary.key_handle, private, public)?;
++            ctx.flush_context(primary.key_handle.into())?;
++            let key = ctx.unseal(object.into())?;
++            ctx.flush_context(object.into())?;
++            Ok(key)
++        }).map_err(|e| FacelockError::Tpm(format!("TPM key load failed: {e}")))?;
++        data.as_slice().try_into().map_err(size_error)
+     }
+
+diff --git a/crates/facelock-cli/src/direct.rs b/crates/facelock-cli/src/direct.rs
+--- a/crates/facelock-cli/src/direct.rs
++++ b/crates/facelock-cli/src/direct.rs
+@@ -277,9 +277,6 @@
+             {
+                 let sealed_path = Path::new(&config.encryption.sealed_key_path);
+-                let mut tpm = facelock_tpm::TpmSealer::new(&config.tpm.tcti)
+-                    .context("TPM initialization failed")?;
+-                let key = tpm.unseal_key_from_file(sealed_path).with_context(|| {
+-                    format!("failed to unseal AES key from {}", sealed_path.display())
+-                })?;
++                let key = facelock_tpm::TpmSealer::unseal_key_once(&config.tpm.tcti, sealed_path)
++                    .context("TPM template key unavailable")?;
+                 Ok((Some(facelock_tpm::SoftwareSealer::from_key(key)), None))
+             }
+diff --git a/crates/facelock-tpm/tests/one_shot.rs b/crates/facelock-tpm/tests/one_shot.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/facelock-tpm/tests/one_shot.rs
+@@ -0,0 +1,25 @@
++use facelock_tpm::TpmSealer;
++
++
++#[cfg(feature = "tpm")]
++#[test]
++#[ignore = "requires a dedicated software TPM"]
++fn one_shot_roundtrip() {
++    let tcti = &std::env::var("OMP_TEST_TCTI").unwrap();
++    assert!(tcti.starts_with("swtpm:path="));
++    let dir = tempfile::tempdir().unwrap();
++    let path = dir.path().join("synthetic");
++    for pcr in [None, Some(&[7u32][..])] {
++        let key = [0x3c; 32];
++        TpmSealer::new(tcti).unwrap().seal_key_to_file(&key, &path, pcr).unwrap();
++        let legacy = TpmSealer::new(tcti).unwrap().unseal_key_from_file(&path);
++        assert!(legacy.unwrap() == key);
++        assert!(TpmSealer::unseal_key_once(tcti, &path).unwrap() == key);
++        let mut bytes = std::fs::read(&path).unwrap();
++        *bytes.last_mut().unwrap() ^= 1;
++        std::fs::write(&path, bytes).unwrap();
++        assert!(TpmSealer::unseal_key_once(tcti, &path).is_err());
++        std::fs::write(&path, [0x42; 7]).unwrap();
++        assert!(TpmSealer::unseal_key_once(tcti, &path).is_err());
++    }
++}

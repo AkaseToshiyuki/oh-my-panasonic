@@ -1,5 +1,5 @@
 import St from 'gi://St';
-import {fmt, wifiSummary, bluetoothSummary, audioSummary, presetLabel, powerSummary} from './readings.js';
+import {fmt, flowSeries, wifiSummary, bluetoothSummary, audioSummary, presetLabel, powerSummary} from './readings.js';
 import {FaceConsent} from './face.js';
 import {CompactStatus} from './statusbar.js';
 import {TouchpadIndicator} from './touchpad.js';
@@ -322,7 +322,7 @@ export default class Panasonic extends Extension {
         button.connect('clicked', () => this.page(page));
         this.body.add_child(button);
     }
-    chart(title, getter, unit, max=null, second=null) {
+    chart(title, getter, unit, max=null, second=null, names=['下载', '上传']) {
         const heading=this.text(()=>title);
         const latest = label('', 'pou-value');
         this.body.add_child(latest);
@@ -347,7 +347,7 @@ export default class Panasonic extends Extension {
             area.maximum = axisMax([...area.points,...area.second], max);
             ticks.forEach((tick,i) => {tick.text = formatTick(area.maximum*(1-i/2));});
             const reading = series => series.length ? formatTick(series.at(-1)[1]) + ' ' + unit : '—';
-            latest.text = second ? [area.points.length?'下载 '+reading(area.points):'',area.second.length?'上传 '+reading(area.second):''].filter(Boolean).join('　')
+            latest.text = second ? [area.points.length?names[0]+' '+reading(area.points):'',area.second.length?names[1]+' '+reading(area.second):''].filter(Boolean).join('　')
                                  : area.points.length ? '最近 ' + reading(area.points) : '';
             const signature = JSON.stringify([area.points, area.second]);
             if (signature !== previousPoints) { previousPoints = signature; area.queue_repaint(); }
@@ -551,8 +551,9 @@ export default class Panasonic extends Extension {
             this.updaters.push(()=>{if(!this.data.care?.supported)careRows.forEach(r=>r.hide());});
             this.chart('电量趋势 · 最近 24 小时 · 纵轴 0–100%',()=>this.data.battery_history??[],'%',100);
             this.text(()=>{const points=this.data.battery_history??[];return points.length>1?`${new Date(points[0][0]*1000).toLocaleTimeString()} → ${new Date(points.at(-1)[0]*1000).toLocaleTimeString()}`:'';});
-            this.chart('电池放电功率 W · 最近 1 小时',()=>this.data.discharge_power_history??[],'W');
-            this.chart('电池充电功率 W · 最近 1 小时',()=>this.data.charge_power_history??[],'W');
+            this.chart('最近 1 小时 · 绿色充电 / 蓝色放电',
+                () => flowSeries(this.data.charge_power_history), 'W', null,
+                () => flowSeries(this.data.discharge_power_history), ['充电', '放电']);
             this.stat('满充容量',()=>fmt(this.metric('energy_full_wh'),' Wh'));
             this.stat('设计容量',()=>fmt(this.metric('energy_full_design_wh'),' Wh'));
             this.stat('电池电压',()=>fmt(this.metric('voltage_v'),' V'));

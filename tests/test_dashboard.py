@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock
 
-from panasonic_on_ubuntu.dashboard import App, chart_points
+from panasonic_on_ubuntu.dashboard import App, Chart, chart_points, chart_summary
 
 
 class DashboardTests(unittest.TestCase):
@@ -10,6 +10,22 @@ class DashboardTests(unittest.TestCase):
         app.get_dbus_connection.return_value = None
         App.brightness_control(app, parent)
         parent.append.assert_not_called()
+
+    def test_history_keeps_zero_after_activity_and_hides_idle_flow(self):
+        self.assertEqual(chart_summary([], 'W'), '')
+        self.assertEqual(chart_summary([[1, 0]], 'W', True), '')
+        self.assertEqual(chart_summary([[1, 0]], 'W'), '最近 0 W')
+        self.assertEqual(chart_summary([[1, 10], [2, 0]], 'W', True), '最近 0 W　峰值 10 W')
+
+    def test_chart_tooltip_uses_time_instead_of_sample_index(self):
+        area, tooltip = Mock(), Mock()
+        area.axis_left = 30
+        area.unit = "W"
+        area.get_width.return_value = 130
+        area.points = [[1, 10], [5, 20], [101, 30]]
+        self.assertFalse(Chart.point_tooltip(area, area, 20, 50, False, tooltip))
+        self.assertTrue(Chart.point_tooltip(area, area, 90, 50, False, tooltip))
+        self.assertTrue(tooltip.set_text.call_args.args[0].endswith('30 W'))
 
     def test_old_chart_rows_preserve_available_columns(self):
         rows = [[1, 0], [2, 8, 2200], None, [], [3, 9, None, 60, 14], [4, float('nan')]]

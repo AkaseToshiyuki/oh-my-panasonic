@@ -11,6 +11,8 @@ import stat
 import struct
 import time
 
+from .state_writer import ConfigReader
+
 ROOT = Path('/run/panasonic-on-ubuntu')
 CONFIG = Path('/etc/panasonic-on-ubuntu/ssd-power.json')
 BASELINE = ROOT/'ssd-power-baseline.json'
@@ -171,6 +173,7 @@ class Controller:
     def __init__(self):
         self.previous = None
         self.next_check = 0
+        self.settings = ConfigReader()
         self.retry = False
         self.external = False
         self.device = None
@@ -180,7 +183,7 @@ class Controller:
         self.next_check = 0
 
     def tick(self, cpu):
-        config = load(CONFIG, {'mode':'follow'})
+        config = self.settings.read(CONFIG, {'mode':'follow'})
         mode = config.get('mode','follow')
         target = desired(mode, cpu)
         key = (mode,target,config.get('request_id'))

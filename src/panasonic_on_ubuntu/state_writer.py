@@ -10,6 +10,29 @@ def signature(path):
     except FileNotFoundError:return None
 
 
+class ConfigReader:
+    """Reuse parsed settings while their file identity and metadata match."""
+    def __init__(self):
+        self.key = self.value = None
+
+    def read(self, path, default):
+        identity = signature(path)
+        if identity is None:
+            self.key = self.value = None
+            return default
+        key = (path, identity)
+        if self.key != key:
+            try:
+                value = json.loads(path.read_text())
+            except FileNotFoundError:
+                self.key = self.value = None
+                return default
+            if not isinstance(value, dict):
+                raise ValueError(f'Invalid settings in {path.name}')
+            self.key, self.value = key, value
+        return self.value.copy()
+
+
 class JsonWriter:
     def __init__(self,path,mode=0o644,heartbeat=None):
         self.path,self.mode,self.heartbeat=path,mode,heartbeat

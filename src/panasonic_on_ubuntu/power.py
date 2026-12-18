@@ -209,7 +209,7 @@ class SupplyGuard:
     """Reduce high-performance requests only on repeated measured battery assist."""
     def __init__(self):
         self.stamp = self.limit = None
-        self.count = 0
+        self.count = self.stable = 0
 
     def update(self, record, now, ceiling, current):
         try:
@@ -220,7 +220,7 @@ class SupplyGuard:
                      and not record['error'] and record['driver_mode'] in (0, 1)
                      and record['phase'] not in ('maintenance-drain', 'maintenance-pause')
                      and sample['present'] is True
-                     and (sample['ac'] is True or sample.get('usb_online') is True)
+                     and (sample.get('ac') is True or sample.get('usb_online') is True)
                      and type(watts) in (float, int) and 0 <= watts <= 150
                      and sample['status'] in ('Charging','Discharging','Full','Not charging'))
         except (KeyError, TypeError, OverflowError):
@@ -232,14 +232,19 @@ class SupplyGuard:
             self.__init__()
         if stamp != self.stamp:
             self.stamp = stamp
-            if sample['status'] == 'Discharging' and watts >= 2:
+            draining = sample['status'] == 'Discharging'
+            if draining and watts >= 2:
+                self.stable = 0
                 self.count += 1
                 if self.count >= 2:
                     self.limit = max(10, min(current, self.limit or ceiling)-min(5, math.ceil(watts)))
             else:
                 self.count = 0
-                if self.limit is not None:
-                    self.limit = self.limit+1 if self.limit+1 < ceiling else None
+                # Battery assist often stops for just one sample after a cut.
+                # Do not restore short bursts until the input has settled.
+                self.stable = 0 if draining and watts >= 0.5 else min(2, self.stable + 1)
+                if self.limit is not None and self.stable >= 2:
+                    self.limit = self.limit + 1 if self.limit + 1 < ceiling else None
         return min(ceiling, self.limit or ceiling)
 
 

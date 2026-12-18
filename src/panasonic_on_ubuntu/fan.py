@@ -1,9 +1,9 @@
 """Temperature-based fan control using the selected driver's expiring lease."""
-import json
 import math
 from pathlib import Path
 import time
 from . import fan_tables
+from .state_writer import ConfigReader
 
 CONFIG = Path('/etc/panasonic-on-ubuntu/fan-control.json')
 FIRMWARE = Path('/sys/devices/platform/pou-firmware')
@@ -63,13 +63,6 @@ def validate(config):
     return data
 
 
-def configuration():
-    try:
-        return validate(json.loads(CONFIG.read_text()))
-    except FileNotFoundError:
-        return dict(DEFAULT)
-
-
 def interpolate(temp, values):
     for index in range(1, len(TEMPS)):
         if temp <= TEMPS[index]:
@@ -82,9 +75,10 @@ def interpolate(temp, values):
 class Controller:
     def __init__(self):
         self.filtered = self.stamp = self.mode = None
-        self.last_percent = self.lower_since = None
+        self.last_percent = self.lower_since = self.renewed_at = None
         self.engaged = False
         self.profile_owned = False
+        self.settings = ConfigReader()
         self.oem = fan_tables.load()
         self.sensor_filtered = {}
         self.temperature_reader = fan_tables.TemperatureReader()
@@ -96,8 +90,7 @@ class Controller:
         self.reusable = False
 
     def cold_sample(self, key, points, temp, now):
-        # Only skip a single EC round trip between two live sensor polls.
-        # CPU temperature and PWM lease renewal always run at full cadence.
+        # Reuse at most one sample. Always poll the live CPU temperature.
         previous = self.previous_cold
         if not self.reusable or previous is None:
             return None
@@ -124,7 +117,7 @@ class Controller:
         if self.engaged:
             (FIRMWARE / 'fan_pwm').write_text('0')
             self.engaged = False
-        self.filtered = None
+        self.filtered = self.renewed_at = None
         self.sensor_filtered.clear()
 
     def restore(self, base_profile):
@@ -134,7 +127,7 @@ class Controller:
             self.profile_owned = False
 
     def tick(self, base_profile, performance=False, light_load=False):
-        config = configuration()
+        config = validate(self.settings.read(CONFIG, {}))
         if performance:
             config = {**config, 'mode': 'performance'}
         mode = config['mode']
@@ -177,7 +170,13 @@ class Controller:
             self.restore(base_profile)
             return state
         profile = 1 if resolved == 'quiet' else 0
-        if int((FIRMWARE / 'fan_profile').read_text()) != profile:
+        # The SR3 watchdog checks temperatures independently and drops PWM
+        # ownership after 8 s. Never defer adjacent renewals or a target change.
+        defer = (cached is not None and self.engaged and self.profile_owned
+                 and self.renewed_at is not None and 0 <= stamp - self.renewed_at < 2.7
+                 and self.last_percent == state['feedback'] == 20
+                 and (FIRMWARE / 'fan_pwm').read_text().strip() == '20')
+        if not defer and int((FIRMWARE / 'fan_profile').read_text()) != profile:
             (FIRMWARE / 'fan_profile').write_text(str(profile))
         self.profile_owned = True
         if mode in ('quiet', 'standard') and not quiet_curve and not oem_active:
@@ -221,7 +220,9 @@ class Controller:
         else:
             self.lower_since = None
         self.engaged = True
-        (FIRMWARE / 'fan_pwm').write_text(str(percent))
+        if not defer or percent != self.last_percent or not 0 <= now - self.renewed_at < 2.7:
+            (FIRMWARE / 'fan_pwm').write_text(str(percent))
+            self.renewed_at = now
         self.last_percent = percent
         if not cached and key is not None:
             self.remember_cold(key, oem[preset], temp, stamp, state['feedback'], sensors)

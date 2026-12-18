@@ -61,8 +61,11 @@ for(const multi of [null,{}, {...triple.multi,fingers:4}, {...triple.multi,point
 console.log('Touchpad frame validation and gesture rendering checks passed');
 
 const readings = await readFile(new URL('../extension/readings.js', import.meta.url), 'utf8');
-const {wifiSummary, bluetoothSummary, audioSummary, presetLabel, powerSummary} = await import(
+const {flowSeries, wifiSummary, bluetoothSummary, audioSummary, presetLabel, powerSummary} = await import(
     'data:text/javascript;base64,' + Buffer.from(readings).toString('base64'));
+assert.deepEqual(flowSeries(null), []);
+assert.deepEqual(flowSeries([[1, 0], [2, NaN], null, [-1, 1]]), []);
+assert.deepEqual(flowSeries([[1, 6], [2, 0], [3, -1]]), [[1, 6], [2, 0]]);
 assert.equal(wifiSummary({}), '');
 assert.equal(wifiSummary({available: true}), '');
 assert.equal(wifiSummary({available: true, enabled: false}), '已关闭');

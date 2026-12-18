@@ -5,6 +5,8 @@ import re
 import subprocess
 import time
 
+from .state_writer import ConfigReader
+
 ROOT=Path('/run/panasonic-on-ubuntu')
 CONFIG=Path('/etc/panasonic-on-ubuntu/peripherals.json')
 BASELINE=ROOT/'peripherals-baseline.json'
@@ -94,6 +96,7 @@ class Controller:
     def __init__(self):
         self.previous=None
         self.previous_request=None
+        self.settings = ConfigReader()
         self.next_refresh=0
         self.retry_after=0
         self.retry_key=None
@@ -101,7 +104,7 @@ class Controller:
         self.baseline={}
 
     def tick(self,cpu_mode):
-        requested=json.loads(read(CONFIG) or '{}').get('mode','follow')
+        requested = self.settings.read(CONFIG, {}).get('mode', 'follow')
         mode=desired_policy(requested,cpu_mode)
         changed=mode!=self.previous or requested!=self.previous_request
         if not changed and time.monotonic()<self.next_refresh:return
@@ -120,8 +123,13 @@ class Controller:
                 baseline=self.baseline.setdefault(key,{'original':item['value'],'last':target,'identity':item.get('identity')})
                 baseline['last']=target
                 save(BASELINE,self.baseline,0o600)
-                try:write(item,target)
-                except (OSError,RuntimeError,ValueError,subprocess.SubprocessError) as exc:errors.append(f"{item['name']}: {exc}")
+                try:
+                    write(item, target)
+                    # write() has already checked the actual device readback.
+                    item['value'] = target
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    errors.append(f"{item['name']}: {exc}")
             self.error='; '.join(errors)
-            found=devices()
+            if errors:
+                found = devices()
         save(ROOT/'peripherals.json',dict(timestamp=time.time(),requested=requested,mode=mode,devices=list(found.values()),error=self.error))

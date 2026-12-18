@@ -10,7 +10,7 @@ from rust_build import environment
 from build_bootguard import build as build_bootguard
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.25.0~rc2'
+VERSION = '0.25.0'
 
 def build():
     build_bootguard()

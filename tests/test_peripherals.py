@@ -12,6 +12,18 @@ class PeripheralTests(unittest.TestCase):
         self.assertEqual(p.desired_policy('system','eco'),'system')
         with self.assertRaises(ValueError):p.desired_policy('unknown','system')
 
+    def test_policy_uses_confirmed_readback_without_second_scan(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            wifi = dict(kind='wifi', name='wlan0', value='off')
+            with patch.multiple(p, ROOT=root, CONFIG=root/'config', BASELINE=root/'restore'), \
+                    patch.object(p, 'devices', return_value={'wifi:wlan0': wifi}) as scan, \
+                    patch.object(p, 'write') as write:
+                p.Controller().tick('eco')
+                scan.assert_called_once()
+                write.assert_called_once()
+                self.assertEqual(p.status()['devices'][0]['value'], 'on')
+
     def test_restore_respects_external_change(self):
         with tempfile.TemporaryDirectory() as directory:
             baseline=Path(directory)/'baseline.json'

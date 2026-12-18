@@ -17,7 +17,7 @@ SOURCE = ROOT/'src/face-gpu'
 REV = '352bbbcb0f8f61cc21e36a1f038442e94fa6e26b'
 WHEEL_SHA = '6b581cf1c3fa759495eb051d1ec5be4b5cb61a4e15265db7b9d56260ea5925d0'
 PKG = 'panasonic-on-ubuntu-face-gpu'
-VERSION = '0.19.0'
+VERSION = '0.20.0'
 RUNTIME = ('libopenvino.so.2540','libopenvino_intel_gpu_plugin.so','libopenvino_onnx_frontend.so.2540',
            'libopenvino_ir_frontend.so.2540','libtbb.so.12','libtbbmalloc.so.2','libtbbbind_2_5.so.3')
 

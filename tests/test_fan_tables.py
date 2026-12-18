@@ -48,11 +48,17 @@ class FanTableTests(unittest.TestCase):
                 def sample(t, light=True):
                     stamp.return_value = t
                     return controller.tick(1, light_load=light)
+                sample(-4)
+                sample(-2)
+                self.assertEqual(controller.renewed_at, -2)
                 sample(0)
+                self.assertEqual(controller.renewed_at, -2)
                 sample(2)
+                self.assertEqual(controller.renewed_at, 2)
                 (root/'fan_pwm').write_text('0')
                 (root/'fan_feedback_percent').write_text('38')
                 self.assertEqual(sample(4)['feedback'], 20)
+                self.assertEqual(controller.renewed_at, 4)
                 self.assertEqual((root/'fan_pwm').read_text(), '20')
                 self.assertEqual(sample(6)['feedback'], 38)
                 sample(8)

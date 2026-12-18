@@ -7,6 +7,18 @@ import unittest
 
 
 class SupplyTests(unittest.TestCase):
+    def test_recovery_pauses_on_small_drain_and_releases_at_ceiling(self):
+        guard = power.SupplyGuard()
+        def reading(t, watts):
+            data = dict(timestamp=t, phase='holding', driver_mode=1, error='',
+                        sample=dict(status='Discharging' if watts else 'Not charging',
+                                    watts=watts, usb_online=True, present=True))
+            return guard.update(data, t, 28, 28)
+        samples = [2, 2, 0, 1, 0, 0, 0]
+        self.assertEqual([reading(5*i, w) for i, w in enumerate(samples)],
+                         [28, 26, 26, 26, 26, 27, 28])
+        self.assertIsNone(guard.limit)
+
     def test_requires_distinct_samples_and_excludes_forced_discharge(self):
         from panasonic_on_ubuntu.power import SupplyGuard
         guard = SupplyGuard()
@@ -18,7 +30,10 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual(guard.update(data, 15, 35, 35), 30)
         data['sample']['status'] = 'Charging'
         data['timestamp'] = 20
-        self.assertEqual(guard.update(data, 20, 35, 35), 31)
+        self.assertEqual(guard.update(data, 20, 35, 35), 30)
+        self.assertEqual(guard.update(data, 21, 35, 35), 30)
+        data['timestamp'] = 25
+        self.assertEqual(guard.update(data, 25, 35, 35), 31)
         self.assertEqual(guard.update(data, 38, 35, 35), 35)
         data['sample']['status'] = 'Discharging'
         for t in (40,45,50):

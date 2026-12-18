@@ -2,6 +2,13 @@ const missing = new Set(['', '—', '未知', '未提供', '未上报', '未汇�
     '等待服务', '接口未提供', '硬件未提供', '供电来源待确认', '供电接口未知',
     '充电状态待确认', '等待电池读数']);
 
+export function flowSeries(rows) {
+    if (!Array.isArray(rows)) return [];
+    const samples = rows.filter(p => Array.isArray(p) && p.length === 2 &&
+        p.every(Number.isFinite) && p[0] >= 0 && p[1] >= 0);
+    return samples.some(p => p[1] > 0) ? samples : [];
+}
+
 export function fmt(value, unit = '') {
     if (value == null || (typeof value === 'number' && !Number.isFinite(value))) return '';
     const result = String(value).trim();
